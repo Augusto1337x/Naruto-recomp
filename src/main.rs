@@ -19,6 +19,7 @@ use cpu::CpuContext;
 use hle::Hle;
 use memory::Memory;
 use std::fs;
+use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -145,6 +146,26 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     let log_spu = std::env::var("LOG_SPU").is_ok();
     let mut spu_peak_max = 0i32;
     let mut spu_active_max = 0usize;
+    // DUMP_WAV=1: grava PCM cru (i16 LE, estéreo 44100) do SPU puro e do mix
+    // final em analysis/audio_spu.pcm e analysis/audio_mix.pcm.
+    let dump_wav = std::env::var("DUMP_WAV").is_ok();
+    let mut wav_spu_file: Option<std::fs::File> = if dump_wav {
+        std::fs::File::create("analysis/audio_spu.pcm").ok()
+    } else {
+        None
+    };
+    let mut wav_mix_file: Option<std::fs::File> = if dump_wav {
+        std::fs::File::create("analysis/audio_mix.pcm").ok()
+    } else {
+        None
+    };
+    let wav_limit: usize = std::env::var("DUMP_WAV_SECS")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(45)
+        * 44100
+        * 2;
+    let mut wav_samples: usize = 0;
     let log_disp = std::env::var("LOG_DISP").is_ok();
     let dump_state3 = std::env::var("DUMP_STATE3").is_ok();
     let log_heap = std::env::var("LOG_HEAP").is_ok();
@@ -1501,6 +1522,13 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 mem.cdxa.tick(&hle.disc_path);
                 mem.spu.mix(frames);
                 let mut samples = mem.spu.take_output();
+                if wav_samples < wav_limit {
+                    if let Some(f) = wav_spu_file.as_mut() {
+                        let bytes: Vec<u8> =
+                            samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                        let _ = f.write_all(&bytes);
+                    }
+                }
                 if log_spu {
                     let spu_peak = samples
                         .iter()
@@ -1556,6 +1584,14 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                     }
                 }
                 mem.cdxa.mix_into(&mut samples);
+                if wav_samples < wav_limit {
+                    if let Some(f) = wav_mix_file.as_mut() {
+                        let bytes: Vec<u8> =
+                            samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+                        let _ = f.write_all(&bytes);
+                    }
+                }
+                wav_samples += samples.len();
                 if !samples.is_empty() {
                     let peak = samples.iter().map(|s| (*s as i32).abs()).max().unwrap_or(0);
                     if peak > 200 && hle.vsync % 60 == 0 {
