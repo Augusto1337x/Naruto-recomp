@@ -268,7 +268,10 @@ impl Spu {
             }
             PHASE_SUSTAIN => {}
             PHASE_RELEASE => {
-                let shift = ((a2 >> 16) & 0x1F).min(11);
+                // ADSR2 (voice+0x0A): bits 0-4 = release shift, bit 5 = modo.
+                // Antes usavamos (a2 >> 16), que e' sempre 0 num registrador de
+                // 16 bits -> release instantaneo (todo som virava clique/bipe).
+                let shift = ((a2 & 0x1F) as u32).min(11);
                 let dec = (8i32 << (11 - shift)).max(1);
                 self.env[v] -= dec;
                 if self.env[v] <= 0 {

@@ -233,6 +233,7 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                 );
             }
             if lba > 0 && lba < 0x10000 && fsize > 0 && fsize < 0x20_0000 {
+                hle.drain_reads(mem);
                 let data = hle.read_lba(lba, fsize);
                 hle.copy_to_ram(mem, a1, &data, a2);
                 if a1 == 0x800A_D450 {
@@ -254,6 +255,12 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
             while hle.last_reads.len() > 16 {
                 hle.last_reads.pop_front();
             }
+            if std::env::var("LOG_CDORDER").is_ok() {
+                eprintln!(
+                    "[cd-order] ReadById id={} dest=0x{:08X} size={} cb=0x{:08X} ra=0x{:08X} fila={} cb_queue={}",
+                    id, a1, a2, a3, cpu.read_reg(31), hle.read_queue.len(), hle.cb_queue.len()
+                );
+            }
             let table = mem.read_u32(0x8006_D718);
             let table = if table == 0 { 0x8005_5898 } else { table };
             let lba = mem.read_u32(table.wrapping_add(id.wrapping_mul(8)));
@@ -272,6 +279,7 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                 if is_overlay || !has_cb {
                     // Overlay: o jogo salta para 0x800AD450 logo apos a chamada,
                     // entao a copia TEM de ser sincrona. Sem callback idem.
+                    hle.drain_reads(mem);
                     let data = hle.read_lba(lba, a2);
                     hle.copy_to_ram(mem, a1, &data, a2);
                     if is_overlay {
@@ -289,6 +297,7 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                 } else if std::env::var("CD_SYNC").is_ok() {
                     // Diagnostico: copia sincrona (como antes da FIFO) para testar
                     // se o loader le o pack antes da copia.
+                    hle.drain_reads(mem);
                     let data = hle.read_lba(lba, a2);
                     hle.copy_to_ram(mem, a1, &data, a2);
                     if has_cb {
@@ -866,6 +875,19 @@ impl Hle {
         let n = (size as usize).min(data.len());
         for i in 0..n {
             mem.write_u8(dest.wrapping_add(i as u32), data[i]);
+        }
+    }
+
+    /// Completa, em ordem FIFO, todas as leituras ainda pendentes e deixa os
+    /// callbacks delas na cb_queue. Chamado antes de qualquer copia sincrona
+    /// (overlay, ReadFileById, ReadById sem callback): sem isso uma leitura
+    /// antiga enfileirada caia DEPOIS da sincrona e sobrescrevia o destino
+    /// (ex.: "NARUTOVRAM" id 300 por cima do modulo PK02 id 1248 em 0x800FCD20).
+    pub fn drain_reads(&mut self, mem: &mut Memory) {
+        while let Some(cbarg) = self.service_read(mem) {
+            if self.call_read_cb && (0x8000_0000..0x8020_0000).contains(&cbarg.0) {
+                self.cb_queue.push_back(cbarg);
+            }
         }
     }
 
