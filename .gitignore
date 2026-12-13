@@ -36,3 +36,6 @@ __pycache__/
 /.idea/
 Thumbs.db
 .DS_Store
+
+# target de diagnostico
+/target_diag/

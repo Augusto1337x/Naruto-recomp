@@ -77,6 +77,7 @@ pub const PSYQ_HOOKS: &[(u32, &str)] = &[
     (0x8003_7138, "VSync"),
     (0x8003_7458, "VSyncCallback"),
     (0x8003_73F8, "InterruptCallback"),
+    (0x8004_61E8, "PadGetState"),
     (0x8002_DF30, "PoolAlloc"),
     (0x8002_DFE4, "PoolFree"),
     (0x8003_F810, "ClearOt"),
@@ -131,6 +132,13 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                     // apresentado usa o display start latcheado, nao o "ao vivo"
                     // (o jogo troca o buffer logo apos desenhar o proximo frame).
                     mem.gpu.display_latched = mem.gpu.display;
+                    // O update de pad do jogo (0x8002E458) so' processa quando
+                    // este flag e' setado. Ele era setado pelo handler de
+                    // VBlank do pad (0x80047920), que trava no JOY_STAT. Setar
+                    // o flag aqui faz o update rodar (PadGetState e' HLE).
+                    if std::env::var("NO_PAD_FLAG").is_err() {
+                        mem.write_u32(0x8006_CBA4, 1);
+                    }
                     // Fiel ao libetc: todo vblank executa o callback registrado
                     // via VSyncCallback (no jogo, 0x8001205C). Esse callback roda
                     // a atualizacao por frame, os timers e o callback de stream
@@ -186,6 +194,25 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                 eprintln!("[intr] InterruptCallback irq={} func=0x{:08X}", irq, a1);
             }
             cpu.write_reg(2, 0);
+        }
+        "PadGetState" => {
+            // libpad depende do SIO (nao emulado). O update de pad do jogo
+            // (0x8002E4E8) zera o estado do controle quando PadGetState < 2,
+            // entao a tela de "numero de jogadores" ignora os botoes. Reporta
+            // pad estavel (3) nos dois ports; PadRead continua fornecendo os
+            // botoes.
+            let port = a0;
+            // 6 = PadStateStable (o jogo checa 2 e 6 em 0x8002E538).
+            // Port 1 fica desconectado: na tela de numero de jogadores o
+            // Player 2 e' COM.
+            let st = if port == 0 { 6 } else { 0 };
+            if std::env::var("LOG_PAD").is_ok() {
+                eprintln!(
+                    "[pad] PadGetState(port={}) -> {} vsync={}",
+                    port, st, hle.vsync
+                );
+            }
+            cpu.write_reg(2, st);
         }
         "CdSearchFile" => {
             let fname = mem.read_cstring(a1, 256);
@@ -527,6 +554,13 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
             cpu.write_reg(2, 0);
         }
         "PadRead" => {
+            if std::env::var("LOG_PAD").is_ok() {
+                eprintln!(
+                    "[pad] PadRead a0={} a1=0x{:08X} a2=0x{:08X} held=0x{:04X} pressed=0x{:04X} state={} vsync={}",
+                    a0, a1, a2, hle.pad_buttons, hle.pad_pressed,
+                    mem.read_u32(0x8006_D760), hle.vsync
+                );
+            }
             // FUN_8002EB70(port, out): o jogo le os botoes em out+0x0C.
             // (Bit 0x0800 = START, conforme o update do TITLE em 0x800ADA8C.)
             // O jogo acumula tres campos distintos: +0x08 (pressed/borda),

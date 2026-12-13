@@ -148,6 +148,10 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     let log_disp = std::env::var("LOG_DISP").is_ok();
     let dump_state3 = std::env::var("DUMP_STATE3").is_ok();
     let log_heap = std::env::var("LOG_HEAP").is_ok();
+    let log_pad = std::env::var("LOG_PAD").is_ok();
+    let mut pad_ret_pending = 0u32;
+    let mut pad_ret_armed = false;
+    let mut pad_ret_name = "";
     let force_state: u32 = std::env::var("FORCE_STATE")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -971,6 +975,25 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 }
             }
             0x8004_E858 => seq_stop += 1,
+            0x8004_61E8 if log_pad => {
+                println!(
+                    "[pad] PadGetState port={} state={} vsync={} ra=0x{:08X}",
+                    cpu.regs[4], mem.read_u32(0x8006_D760), hle.vsync, cpu.regs[31]
+                );
+                pad_ret_pending = cpu.regs[31];
+                pad_ret_armed = pad_ret_pending != 0;
+                pad_ret_name = "PadGetState";
+            }
+            0x8004_62B8 if log_pad => {
+                println!(
+                    "[pad] PadInfoMode port={} a1={} a2={} state={} vsync={} ra=0x{:08X}",
+                    cpu.regs[4], cpu.regs[5], cpu.regs[6], mem.read_u32(0x8006_D760),
+                    hle.vsync, cpu.regs[31]
+                );
+                pad_ret_pending = cpu.regs[31];
+                pad_ret_armed = pad_ret_pending != 0;
+                pad_ret_name = "PadInfoMode";
+            }
             0x8002_DE60 if log_heap => {
                 println!(
                     "[heap] set_from_end a0=0x{:08X} vsync={} instr={}",
@@ -1381,6 +1404,13 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                     p51_1078_last = v;
                 }
             }
+        }
+        if log_pad && pad_ret_armed && cpu.pc == pad_ret_pending {
+            println!(
+                "[pad] {} ret v0={} (0x{:08X}) vsync={}",
+                pad_ret_name, cpu.regs[2] as i32, cpu.regs[2], hle.vsync
+            );
+            pad_ret_armed = false;
         }
         if log_p51 && p51_ret_armed && cpu.pc == p51_ret_pending {
             println!(
