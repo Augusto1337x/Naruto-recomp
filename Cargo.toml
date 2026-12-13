@@ -10,3 +10,8 @@ env_logger = "0.11"
 # Biblioteca leve para janela, áudio e renderização 2D rápida na fase inicial
 macroquad = "0.4"
 cpal = "0.15"
+
+# `cargo run` (dev) com otimizacao: o interpretador MIPS e' o gargalo e sem
+# isso o jogo roda a ~20 fps em vez de ~60. Mantem debuginfo para depurar.
+[profile.dev]
+opt-level = 2
