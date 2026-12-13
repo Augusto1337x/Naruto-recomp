@@ -570,14 +570,24 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
             for k in 0..0x14u32 {
                 mem.write_u8(out.wrapping_add(k), 0);
             }
+            // Porta 0 e' o controle do jogador 1; as demais ficam
+            // desconectadas (0). Antes o mesmo pad era devolvido para TODAS as
+            // portas (0-3 e 16-19) e a tela de "numero de jogadores", que varre
+            // os controles para ver em qual voce apertou O, nao conseguia
+            // atribuir o Player 1.
+            let (held, pressed, repeat) = if a0 == 0 {
+                (hle.pad_buttons, hle.pad_pressed, hle.pad_repeat)
+            } else {
+                (0, 0, 0)
+            };
             // Evidencia no codigo recompilado (0x800B5080/0x800B53xx, 0x800AEC3C):
             //   +0x0C & 0x20 = confirmar (Circulo), +0x0C & 0x40 = voltar (X)
             //   +0x10 bits 12/14 = Up/Down da navegacao (D-pad, com repeticao)
             // Borda/repeticao sao calculadas 1x por VSync (pad_tick), nao por
             // chamada: PadRead e chamado em varios pontos no mesmo frame.
-            mem.write_u32(out.wrapping_add(8), hle.pad_buttons); // held
-            mem.write_u32(out.wrapping_add(12), hle.pad_pressed); // pressed (borda)
-            mem.write_u32(out.wrapping_add(16), hle.pad_repeat); // pressed + auto-repeat
+            mem.write_u32(out.wrapping_add(8), held);
+            mem.write_u32(out.wrapping_add(12), pressed);
+            mem.write_u32(out.wrapping_add(16), repeat);
             cpu.write_reg(2, 1);
         }
         "GsDrawOt" => {

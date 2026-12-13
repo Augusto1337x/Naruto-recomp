@@ -2285,10 +2285,10 @@ async fn window_loop() {
                 },
             );
             draw_text(
-                "Enter/Espaco = START   Esc = sair",
+                "Setas = D-pad   Z = O   X = X   S = Tri   A = Qua   Enter = START   Esc = sair",
                 10.0,
                 22.0,
-                20.0,
+                18.0,
                 WHITE,
             );
         }
