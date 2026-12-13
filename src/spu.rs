@@ -1,0 +1,360 @@
+//! SPU (Sound Processing Unit) — modelo funcional.
+//!
+//! - RAM de 512 KiB, registradores de 24 vozes, DMA (canal 4) e escrita manual.
+//! - Decodificação SPU-ADPCM (BRR), envelope ADSR simplificado e mistura estéreo
+//!   a 44100 Hz. Sem reverb por enquanto.
+
+pub const SPU_BASE: u32 = 0x1F80_1C00;
+pub const SPU_END: u32 = 0x1F80_1E00;
+pub const SPU_RAM_SIZE: usize = 512 * 1024;
+const VOICES: usize = 24;
+
+const PHASE_OFF: u8 = 0;
+const PHASE_ATTACK: u8 = 1;
+const PHASE_DECAY: u8 = 2;
+const PHASE_SUSTAIN: u8 = 3;
+const PHASE_RELEASE: u8 = 4;
+
+/// Coeficientes do filtro ADPCM (f0, f1) por filtro 0..4.
+const F0: [i32; 5] = [0, 60, 115, 98, 122];
+const F1: [i32; 5] = [0, 0, -52, -55, -60];
+
+pub struct Spu {
+    pub ram: Vec<u8>,
+    /// 0x1F801C00..0x1F801DFF em palavras de 16 bits.
+    pub regs: [u16; 0x100],
+    pub transfer_addr: u32,
+    pub log: u32,
+    pub dma_words: u64,
+    pub key_on_count: u64,
+    pub key_off_count: u64,
+    pub last_key_mask: u32,
+    pub last_pitch: u16,
+
+    // ---- estado das vozes ----
+    addr: [u32; VOICES],
+    loop_addr: [u32; VOICES],
+    counter: [u32; VOICES],
+    env: [i32; VOICES],
+    phase: [u8; VOICES],
+    buf: [[i16; 28]; VOICES],
+    old: [i16; VOICES],
+    older: [i16; VOICES],
+    keyed: [bool; VOICES],
+    endx: u32,
+    /// Amostras estéreo empilhadas aguardando o consumidor de áudio.
+    pub out: Vec<i16>,
+}
+
+impl Spu {
+    pub fn new() -> Self {
+        Self {
+            ram: vec![0; SPU_RAM_SIZE],
+            regs: [0; 0x100],
+            transfer_addr: 0,
+            log: 0,
+            dma_words: 0,
+            key_on_count: 0,
+            key_off_count: 0,
+            last_key_mask: 0,
+            last_pitch: 0,
+            addr: [0; VOICES],
+            loop_addr: [0; VOICES],
+            counter: [0; VOICES],
+            env: [0; VOICES],
+            phase: [PHASE_OFF; VOICES],
+            buf: [[0; 28]; VOICES],
+            old: [0; VOICES],
+            older: [0; VOICES],
+            keyed: [false; VOICES],
+            endx: 0,
+            out: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn reg_index(phys: u32) -> Option<usize> {
+        if (SPU_BASE..SPU_END).contains(&phys) {
+            Some(((phys - SPU_BASE) / 2) as usize)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn voice_start(v: usize) -> usize {
+        v * 8
+    }
+
+    fn key_on(&mut self, low: u32, high: u32) {
+        let mask = low | (high << 16);
+        self.last_key_mask = mask;
+        self.endx &= !mask;
+        for v in 0..VOICES {
+            if mask & (1 << v) != 0 {
+                self.start_voice(v);
+            }
+        }
+        self.key_on_count += 1;
+        if self.log < 80 {
+            self.log += 1;
+            eprintln!("[spu] key-on mask=0x{:06X}", mask & 0xFFFFFF);
+        }
+    }
+
+    fn key_off(&mut self, low: u32, high: u32) {
+        let mask = low | (high << 16);
+        for v in 0..VOICES {
+            if mask & (1 << v) != 0 && self.phase[v] != PHASE_OFF {
+                self.phase[v] = PHASE_RELEASE;
+            }
+        }
+        self.key_off_count += 1;
+        if self.log < 80 {
+            self.log += 1;
+            eprintln!("[spu] key-off mask=0x{:06X}", mask & 0xFFFFFF);
+        }
+    }
+
+    fn start_voice(&mut self, v: usize) {
+        let b = Self::voice_start(v);
+        let start = (self.regs[b + 3] as u32 & 0xFFFF) * 8;
+        self.addr[v] = start & 0x7_FFFF;
+        self.loop_addr[v] = self.addr[v];
+        self.counter[v] = 0;
+        self.env[v] = 0;
+        self.phase[v] = PHASE_ATTACK;
+        self.old[v] = 0;
+        self.older[v] = 0;
+        self.keyed[v] = true;
+        self.load_block(v);
+    }
+
+    /// Decodifica o bloco de 16 bytes atual para `buf[v]` e aplica loop/end.
+    fn load_block(&mut self, v: usize) {
+        let addr = (self.addr[v] as usize) & 0x7_FFE0;
+        let header = self.ram[addr];
+        let flags = self.ram[addr + 1];
+        let shift = (header & 0x0F) as u32;
+        let filter = ((header >> 4) & 0x07) as usize;
+        let (f0, f1) = if filter < 5 {
+            (F0[filter], F1[filter])
+        } else {
+            (0, 0)
+        };
+        let mut old = self.old[v] as i32;
+        let mut older = self.older[v] as i32;
+        for i in 0..28 {
+            let byte = self.ram[addr + 2 + i / 2];
+            let nib = if i % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+            let nib_s = if nib & 8 != 0 {
+                nib as i32 - 16
+            } else {
+                nib as i32
+            };
+            let s = (nib_s << 12) >> shift.min(12);
+            let sample = (s + ((old * f0 + older * f1 + 32) >> 6)).clamp(-32768, 32767);
+            self.buf[v][i] = sample as i16;
+            older = old;
+            old = sample;
+        }
+        self.old[v] = old as i16;
+        self.older[v] = older as i16;
+
+        // Loop start
+        if flags & 0x04 != 0 {
+            self.loop_addr[v] = addr as u32;
+        }
+        let next = ((addr + 16) & 0x7_FFFF) as u32;
+        self.addr[v] = next;
+        if flags & 0x01 != 0 {
+            // Loop end
+            self.endx |= 1 << v;
+            if flags & 0x02 != 0 {
+                // End+Mute: volta para o loop e silencia
+                self.addr[v] = self.loop_addr[v];
+                self.env[v] = 0;
+                self.phase[v] = PHASE_RELEASE;
+            } else {
+                // End+Repeat
+                self.addr[v] = self.loop_addr[v];
+            }
+        }
+    }
+
+    fn adsr_tick(&mut self, v: usize) {
+        let b = Self::voice_start(v);
+        let a1 = self.regs[b + 4] as u32;
+        let a2 = self.regs[b + 5] as u32;
+        match self.phase[v] {
+            PHASE_ATTACK => {
+                let shift = ((a1 >> 10) & 0x1F).min(11);
+                let step = (a1 >> 8) & 3;
+                let inc = ((7 - step as i32) << (11 - shift)).max(1);
+                self.env[v] += inc;
+                if self.env[v] >= 0x7FFF {
+                    self.env[v] = 0x7FFF;
+                    self.phase[v] = PHASE_DECAY;
+                }
+            }
+            PHASE_DECAY => {
+                let shift = ((a1 >> 4) & 0x0F).min(11);
+                let sustain = (((a1 & 0x0F) + 1) * 0x800) as i32;
+                let dec = (8i32 << (11 - shift)).max(1);
+                self.env[v] -= dec;
+                if self.env[v] <= sustain {
+                    self.env[v] = sustain;
+                    self.phase[v] = PHASE_SUSTAIN;
+                }
+            }
+            PHASE_SUSTAIN => {}
+            PHASE_RELEASE => {
+                let shift = ((a2 >> 16) & 0x1F).min(11);
+                let dec = (8i32 << (11 - shift)).max(1);
+                self.env[v] -= dec;
+                if self.env[v] <= 0 {
+                    self.env[v] = 0;
+                    self.phase[v] = PHASE_OFF;
+                    self.keyed[v] = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Gera `frames` amostras estéreo entrelaçadas (L,R) a 44100 Hz.
+    pub fn mix(&mut self, frames: usize) {
+        let main_l = self.regs[0xC0] as i16 as i32;
+        let main_r = self.regs[0xC1] as i16 as i32;
+        self.out.reserve(frames * 2);
+        for _ in 0..frames {
+            let mut l: i64 = 0;
+            let mut r: i64 = 0;
+            for v in 0..VOICES {
+                if self.phase[v] == PHASE_OFF || !self.keyed[v] {
+                    continue;
+                }
+                self.adsr_tick(v);
+                if self.env[v] <= 0 {
+                    continue;
+                }
+                let b = Self::voice_start(v);
+                let pitch = self.regs[b + 2] as u32;
+                // Counter é 12.12: bit 12+ seleciona a amostra.
+                self.counter[v] = self.counter[v].wrapping_add(pitch.max(1));
+                let mut idx = (self.counter[v] >> 12) as usize;
+                let mut guard = 0;
+                while idx >= 28 && guard < 8 {
+                    self.counter[v] = self.counter[v].saturating_sub(28 << 12);
+                    self.load_block(v);
+                    idx = (self.counter[v] >> 12) as usize;
+                    guard += 1;
+                }
+                let idx = idx.min(27);
+                let s = self.buf[v][idx] as i64;
+                let env = self.env[v].max(0) as i64;
+                let vl = self.regs[b] as i16 as i64;
+                let vr = self.regs[b + 1] as i16 as i64;
+                let samp = (s * env) >> 15;
+                l += (samp * vl) >> 15;
+                r += (samp * vr) >> 15;
+            }
+            let l = ((l * main_l as i64) >> 15).clamp(-32768, 32767) as i16;
+            let r = ((r * main_r as i64) >> 15).clamp(-32768, 32767) as i16;
+            self.out.push(l);
+            self.out.push(r);
+        }
+    }
+
+    pub fn take_output(&mut self) -> Vec<i16> {
+        std::mem::take(&mut self.out)
+    }
+
+    pub fn write(&mut self, phys: u32, val: u32, width: usize) {
+        let Some(idx) = Self::reg_index(phys) else { return };
+        let words = if width >= 4 { 2 } else { 1 };
+        for k in 0..words {
+            if idx + k < self.regs.len() {
+                self.regs[idx + k] = ((val >> (16 * k)) & 0xFFFF) as u16;
+            }
+        }
+        let reg = phys - SPU_BASE;
+        match reg {
+            0x188 => self.key_on(self.regs[0xC4] as u32, 0),
+            0x18A => self.key_on(0, (self.regs[0xC5] as u32) & 0xFF),
+            0x18C => self.key_off(self.regs[0xC6] as u32, 0),
+            0x18E => self.key_off(0, (self.regs[0xC7] as u32) & 0xFF),
+            0x1AA => {
+                if self.log < 80 {
+                    self.log += 1;
+                    eprintln!(
+                        "[spu] ATTR <- 0x{:04X} (enable={} unmute={} mode={})",
+                        self.regs[idx],
+                        (self.regs[idx] >> 15) & 1,
+                        (self.regs[idx] >> 14) & 1,
+                        (self.regs[idx] >> 4) & 3
+                    );
+                }
+            }
+            0x1A6 => {
+                self.transfer_addr = ((self.regs[idx] as u32) & 0xFFFF) * 8;
+            }
+            0x1A8 => {
+                let a = (self.transfer_addr as usize) & 0x7_FFFF;
+                let v = self.regs[idx];
+                if a + 1 < self.ram.len() {
+                    self.ram[a] = (v & 0xFF) as u8;
+                    self.ram[a + 1] = (v >> 8) as u8;
+                    self.transfer_addr = ((a + 2) as u32) & 0x7_FFFF;
+                }
+            }
+            _ => {}
+        }
+        if reg < 0x180 && reg % 0x10 == 4 {
+            let p = self.regs[idx];
+            if p != 0 && p != self.last_pitch {
+                self.last_pitch = p;
+            }
+        }
+    }
+
+    pub fn read(&self, phys: u32) -> u32 {
+        if let Some(idx) = Self::reg_index(phys) {
+            if (SPU_BASE + 0xD9C..SPU_BASE + 0xDA0).contains(&phys) {
+                return self.endx & 0xFFFF;
+            }
+            let lo = self.regs[idx] as u32;
+            let hi = if idx + 1 < self.regs.len() {
+                self.regs[idx + 1] as u32
+            } else {
+                0
+            };
+            lo | (hi << 16)
+        } else {
+            0
+        }
+    }
+
+    pub fn dma_write_from_ram(&mut self, main_ram: &[u8], madr: u32, words: usize) {
+        let mut src = (madr & 0x1F_FFFF) as usize;
+        let mut dst = (self.transfer_addr as usize) & 0x7_FFFF;
+        for _ in 0..words {
+            if src + 4 > main_ram.len() || dst + 4 > self.ram.len() {
+                break;
+            }
+            self.ram[dst..dst + 4].copy_from_slice(&main_ram[src..src + 4]);
+            src += 4;
+            dst += 4;
+            self.dma_words += 1;
+        }
+        self.transfer_addr = (dst as u32) & 0x7_FFFF;
+    }
+
+    pub fn summary(&self) {
+        eprintln!(
+            "[spu] resumo: dma_words={} key_on={} key_off={} last_mask=0x{:06X} transfer=0x{:05X}",
+            self.dma_words, self.key_on_count, self.key_off_count, self.last_key_mask,
+            self.transfer_addr
+        );
+    }
+}

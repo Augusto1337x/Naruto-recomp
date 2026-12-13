@@ -1,0 +1,1035 @@
+use crate::cpu::CpuContext;
+use crate::iso::{self, DiscFile};
+use crate::memory::Memory;
+use std::collections::VecDeque;
+
+/// (endereço do stub, vetor, função)
+pub const BIOS_STUBS: &[(u32, u8, u8)] = &[
+    (0x8003_5708, 0xA0, 0x39), // InitHeap
+    (0x8003_5718, 0xA0, 0x70), // _bu_init
+    (0x8003_5728, 0xB0, 0x08), // OpenEvent
+    (0x8003_5738, 0xB0, 0x09), // CloseEvent
+    (0x8003_5748, 0xB0, 0x0B), // TestEvent
+    (0x8003_5758, 0xB0, 0x0C), // EnableEvent
+    (0x8003_5798, 0xB0, 0x32), // open
+    (0x8003_57A8, 0xB0, 0x33), // lseek
+    (0x8003_57B8, 0xB0, 0x34), // read
+    (0x8003_57C8, 0xB0, 0x35), // write
+    (0x8003_57D8, 0xB0, 0x36), // close
+    (0x8003_57E8, 0xB0, 0x43), // nextfile
+    (0x8003_5A98, 0xB0, 0x42), // firstfile2
+    (0x8003_7348, 0xB0, 0x5B), // ChangeClearPAD
+    (0x8003_7358, 0xC0, 0x0A), // ChangeClearRCnt
+    (0x8003_7A90, 0xA0, 0x72), // _96_remove
+    (0x8003_7AA8, 0xB0, 0x17), // ReturnFromException
+    (0x8003_7AB8, 0xB0, 0x18), // ResetEntryInt
+    (0x8003_7AC8, 0xB0, 0x19), // HookEntryInt
+    (0x8003_E518, 0xA0, 0x44), // FlushCache
+    (0x8004_1EA8, 0xA0, 0x49), // GPU_cw
+    (0x8004_65A8, 0xC0, 0x02), // SysEnqIntRP
+    (0x8004_65B8, 0xC0, 0x03), // SysDeqIntRP
+    (0x8005_4C88, 0xA0, 0xAB), // _card_info
+    (0x8005_4C98, 0xA0, 0xAC), // _card_load
+    (0x8005_4CA8, 0xB0, 0x5D), // _card_wait
+    (0x8005_4CF8, 0xB0, 0x4E), // _card_write
+    (0x8005_4D08, 0xB0, 0x50), // _new_card
+    (0x8005_50A8, 0xB0, 0x12), // InitPAD2
+    (0x8005_50B8, 0xB0, 0x13), // StartPAD2
+    (0x8005_50C8, 0xB0, 0x15), // PAD_init2
+    (0x8005_51E8, 0xB0, 0x4A), // InitCARD2
+    (0x8005_51F8, 0xB0, 0x4B), // StartCARD2
+    (0x8005_5208, 0xB0, 0x4C), // StopCARD2
+    (0x8005_5878, 0xB0, 0x4F), // _card_read
+    (0x8005_5888, 0xB0, 0x5C), // _card_status
+    (0x8003_9718, 0xB0, 0x07), // DeliverEvent
+    (0x8004_A868, 0xB0, 0x0A), // WaitEvent
+];
+
+pub fn stub_for(pc: u32) -> Option<(u8, u8)> {
+    BIOS_STUBS.iter().find(|(a, _, _)| *a == pc).map(|(_, v, f)| (*v, *f))
+}
+
+/// Funções PsyQ que dependem de hardware e podem ser substituídas por stubs
+/// enquanto o runtime não implementa CD/GPU/timers de verdade.
+pub const PSYQ_HOOKS: &[(u32, &str)] = &[
+    (0x8003_BF6C, "CD_sync"),
+    (0x8003_C1EC, "CD_ready"),
+    (0x8003_C4B4, "CD_cw"),
+    (0x8003_CB58, "CD_init"),
+    (0x8003_CD38, "CD_datasync"),
+    (0x8003_9E78, "CdInit"),
+    (0x8003_D1C8, "CdControl"),
+    (0x8003_D304, "CdControlF"),
+    (0x8003_D438, "CdControlB"),
+    (0x8003_DCD8, "CdRead"),
+    (0x8003_AA38, "CdRead2"),
+    (0x8003_DE74, "CdReadSync"),
+    (0x8003_A048, "CdSearchFile"),
+    (0x8002_D070, "ReadFileByName"),
+    (0x8002_D7F8, "ReadFileById"),
+    (0x8002_D160, "ReadById"),
+    (0x8002_D118, "WaitRead"),
+    (0x8001_796C, "CdBusy"),
+    (0x8003_5AA8, "InitHeap3"),
+    (0x8003_5B08, "malloc3"),
+    (0x8003_5BB8, "free3"),
+    (0x8003_F324, "DrawSync"),
+    (0x8003_7138, "VSync"),
+    (0x8003_7458, "VSyncCallback"),
+    (0x8002_DF30, "PoolAlloc"),
+    (0x8002_DFE4, "PoolFree"),
+    (0x8003_F810, "ClearOt"),
+    (0x8004_5A68, "GsDrawOt"),
+    (0x8003_F5D0, "LoadImage"),
+    (0x8002_EB70, "PadRead"),
+];
+
+pub fn psyq_hook_for(pc: u32) -> Option<&'static str> {
+    PSYQ_HOOKS.iter().find(|(a, _)| *a == pc).map(|(_, n)| *n)
+}
+
+pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut Hle) {
+    let a0 = cpu.read_reg(4);
+    let a1 = cpu.read_reg(5);
+    let a2 = cpu.read_reg(6);
+    let a3 = cpu.read_reg(7);
+    // Args 5..7 vem na pilha do chamador (sp+16, +20, +24).
+    let sp = cpu.read_reg(29);
+    let st5 = mem.read_u32(sp.wrapping_add(16));
+    let st6 = mem.read_u32(sp.wrapping_add(20));
+    let st7 = mem.read_u32(sp.wrapping_add(24));
+    if hle.verbose
+        && hle.calls.len() < 800
+        && (a3 != 0 || matches!(name, "ReadById" | "ReadFileByName" | "ReadFileById" | "CdRead"))
+    {
+        eprintln!(
+            "[cb] {} a0=0x{:08X} a1=0x{:08X} a2=0x{:08X} a3=0x{:08X} stk=({:08X},{:08X},{:08X})",
+            name, a0, a1, a2, a3, st5, st6, st7
+        );
+    }
+    if hle.verbose && hle.calls.len() < 800 {
+        hle.calls.push(format!("psyq:{}", name));
+        eprintln!(
+            "[psyq] {} a0=0x{:08X} a1=0x{:08X} a2=0x{:08X}",
+            name, a0, a1, a2
+        );
+    }
+    match name {
+        "VSync" => {
+            // PsyQ: VSync(0) espera o proximo vblank; VSync(-1) LE o contador de
+            // frames (nao incrementa); VSync(1) devolve o contador de hblank.
+            // Antes o contador subia a cada chamada, entao um poll de VSync(-1)
+            // "passava" um frame por leitura e timers ficavam errados.
+            let mode = a0 as i32;
+            match mode {
+                -1 => cpu.write_reg(2, hle.vsync),
+                1 => cpu.write_reg(2, hle.vsync.saturating_mul(2)),
+                _ => {
+                    hle.vsync = hle.vsync.wrapping_add(1);
+                    // Fiel ao libetc: todo vblank executa o callback registrado
+                    // via VSyncCallback (no jogo, 0x8001205C). Esse callback roda
+                    // a atualizacao por frame, os timers e o callback de stream
+                    // do CD (gp+0xF4 = 0x80026E24). Era isso que faltava para o
+                    // pre-estagio avancar sem nenhum atalho.
+                    let cur_state = mem.read_u32(0x8006_D760);
+                    if hle.vblank_cb != 0
+                        && hle.cb_depth == 0
+                        && matches!(cur_state, 2 | 3 | 4 | 7 | 8 | 9)
+                    {
+                        hle.cb_queue.push_back((hle.vblank_cb, 0));
+                        // Callback de VBlank do motor de som (0x80047920):
+                        // marca o flag que faz 0x8002E458 processar o SEQ e
+                        // fazer key-on das vozes do SPU (BGM de titulo/menu).
+                        hle.cb_queue.push_back((0x8004_7920, 0));
+                    }
+                    if hle.vsync == 1900 || hle.vsync == 2300 {
+                        mem.gpu.order_dump = true;
+                        mem.gpu.order_count = 0;
+                        mem.gpu.order_poly = 0;
+                    }
+                    if hle.vsync == 1902 || hle.vsync == 2302 {
+                        mem.gpu.order_dump = false;
+                    }
+                    if hle.vsync == 2200 {
+                        mem.gpu.poly_watch = true;
+                        mem.gpu.poly_watch_n = 0;
+                    }
+                    cpu.write_reg(2, 0)
+                }
+            }
+        }
+        "VSyncCallback" => {
+            // PsyQ: registra o callback de VBlank. Guardamos para disparar 1x/frame.
+            hle.vblank_cb = a0;
+            eprintln!("[vbreg] VSyncCallback a0=0x{:08X}", a0);
+            cpu.write_reg(2, 1);
+        }
+        "CdSearchFile" => {
+            let fname = mem.read_cstring(a1, 256);
+            if let Some(f) = hle.find_iso(&fname) {
+                hle.write_cdlfile(mem, a0, f.lba, f.size, &f.name);
+                cpu.write_reg(2, a0);
+                if hle.verbose {
+                    eprintln!(
+                        "[cd] CdSearchFile({}) -> LBA {} size {}",
+                        fname, f.lba, f.size
+                    );
+                }
+            } else {
+                cpu.write_reg(2, 0);
+            }
+        }
+        "ReadFileByName" => {
+            let fname = mem.read_cstring(a0, 256);
+            if let Some(f) = hle.find_iso(&fname) {
+                let data = hle.read_lba(f.lba, f.size);
+                hle.copy_to_ram(mem, a1, &data, a2);
+                cpu.write_reg(2, 1);
+                if hle.verbose {
+                    eprintln!(
+                        "[cd] ReadFileByName({}) -> 0x{:08X} ({} bytes)",
+                        fname,
+                        a1,
+                        (a2 as usize).min(data.len())
+                    );
+                }
+            } else {
+                cpu.write_reg(2, 0);
+            }
+        }
+        "ReadFileById" => {
+            let id = a0;
+            let table = mem.read_u32(0x8006_D718);
+            let table = if table == 0 { 0x8005_5898 } else { table };
+            let lba = mem.read_u32(table.wrapping_add(id.wrapping_mul(8)));
+            let fsize = mem.read_u32(table.wrapping_add(id.wrapping_mul(8)).wrapping_add(4));
+            if id == 0x306 || id == 44 {
+                eprintln!(
+                    "[readfile] id={} dest=0x{:08X} size={} table=0x{:08X} lba={} fsize={}",
+                    id, a1, a2, table, lba, fsize
+                );
+            }
+            if lba > 0 && lba < 0x10000 && fsize > 0 && fsize < 0x20_0000 {
+                let data = hle.read_lba(lba, fsize);
+                hle.copy_to_ram(mem, a1, &data, a2);
+                if a1 == 0x800A_D450 {
+                    hle.detect_overlay(lba);
+                }
+                // A funcao real devolve o numero de bytes lidos (>0 = sucesso).
+                // Vários callers (ex.: 0x8001A500) fazem `beqz v0` e pulam o
+                // memcpy/copia da fonte se devolvermos 0. Era a causa da tabela
+                // de strings/fonte ausente em 0x80089DB8.
+                cpu.write_reg(2, fsize);
+            } else {
+                cpu.write_reg(2, 0);
+            }
+        }
+        "ReadById" => {
+            // Fun_8002D160(id, dest, size): lê a entrada `id` da tabela de arquivos.
+            let id = a0;
+            hle.last_reads.push_back((id, a1, a2, a3));
+            while hle.last_reads.len() > 16 {
+                hle.last_reads.pop_front();
+            }
+            let table = mem.read_u32(0x8006_D718);
+            let table = if table == 0 { 0x8005_5898 } else { table };
+            let lba = mem.read_u32(table.wrapping_add(id.wrapping_mul(8)));
+            let fsize = mem.read_u32(table.wrapping_add(id.wrapping_mul(8)).wrapping_add(4));
+            if lba > 0 && lba < 0x10000 && fsize > 0 && fsize < 0x20_0000 {
+                let sp = cpu.read_reg(29);
+                // Só o loader do MENU (0x800B39F0) usa o argumento (índice do
+                // próximo chunk). Os loaders de pack/overlay ignoram-no.
+                let cb_arg = if a3 >= 0x800B_0000 {
+                    mem.read_u32(sp.wrapping_add(0x10))
+                } else {
+                    0
+                };
+                let is_overlay = a1 == 0x800A_D450;
+                let has_cb = hle.call_read_cb && (0x8000_0000..0x8020_0000).contains(&a3);
+                if is_overlay || !has_cb {
+                    // Overlay: o jogo salta para 0x800AD450 logo apos a chamada,
+                    // entao a copia TEM de ser sincrona. Sem callback idem.
+                    let data = hle.read_lba(lba, a2);
+                    hle.copy_to_ram(mem, a1, &data, a2);
+                    if is_overlay {
+                        hle.detect_overlay(lba);
+                    }
+                    if has_cb {
+                        hle.cb_queue.push_back((a3, cb_arg));
+                        hle.cb_fired += 1;
+                        hle.cb_at = cpu.instructions.saturating_add(5000);
+                        eprintln!(
+                            "[cb-queue] overlay id={} dest=0x{:08X} size={} cb=0x{:08X}",
+                            id, a1, a2, a3
+                        );
+                    }
+                } else if std::env::var("CD_SYNC").is_ok() {
+                    // Diagnostico: copia sincrona (como antes da FIFO) para testar
+                    // se o loader le o pack antes da copia.
+                    let data = hle.read_lba(lba, a2);
+                    hle.copy_to_ram(mem, a1, &data, a2);
+                    if has_cb {
+                        hle.cb_queue.push_back((a3, cb_arg));
+                        hle.cb_fired += 1;
+                        hle.cb_at = cpu.instructions.saturating_add(5000);
+                    }
+                    eprintln!(
+                        "[cd-sync] ReadById id={} lba={} dest=0x{:08X} size={} cb=0x{:08X} arg={}",
+                        id, lba, a1, a2, a3, cb_arg
+                    );
+                } else {
+                    // Dados (heap): enfileira; a copia acontece no disparo (FIFO).
+                    hle.read_queue.push_back(ReadReq {
+                        lba,
+                        dest: a1,
+                        size: a2,
+                        cb: a3,
+                        arg: cb_arg,
+                    });
+                    hle.cb_fired += 1;
+                    hle.cb_at = cpu.instructions.saturating_add(5000);
+                    eprintln!(
+                        "[cd-queue] ReadById id={} lba={} dest=0x{:08X} size={} cb=0x{:08X} arg={}",
+                        id, lba, a1, a2, a3, cb_arg
+                    );
+                }
+                if a1 >= 0x800A_D450 {
+                    hle.loaded_overlay_end = hle.loaded_overlay_end.max(a1.saturating_add(a2));
+                }
+                if hle.verbose && hle.calls.len() < 800 {
+                    eprintln!(
+                        "[cd] ReadById({}) -> LBA {} size {} -> 0x{:08X}",
+                        id, lba, fsize, a1
+                    );
+                }
+            } else {
+                // Antes isso era silencioso: o callback nunca disparava e o dado
+                // nunca chegava (candidato a "fonte/texto ausente").
+                eprintln!(
+                    "[cd] ReadById id={} IGNORADO (tabela: lba={} size={}) dest=0x{:08X} size_arg={} cb=0x{:08X} ra=0x{:08X}",
+                    id, lba, fsize, a1, a2, a3, cpu.read_reg(31)
+                );
+            }
+            cpu.write_reg(2, 1);
+        }
+        "WaitRead" => {
+            // WaitRead(a0=cb): no original, chama o cb a cada VSync ate' acabar.
+            if hle.call_read_cb && (0x8000_0000..0x8020_0000).contains(&a0) {
+                hle.cb_queue.push_back((a0, 0));
+                hle.cb_fired += 1;
+                hle.cb_at = cpu.instructions.saturating_add(5000);
+                eprintln!("[cb-fire] WaitRead cb=0x{:08X}", a0);
+            }
+            cpu.write_reg(2, 0)
+        }
+        "CdBusy" => cpu.write_reg(2, if hle.read_queue.is_empty() { 0 } else { 1 }),
+        "InitHeap3" => {
+            // PsyQ InitHeap3 retorna imediatamente se addr==0 ou size==0 (no-op).
+            if a0 != 0 && a1 != 0 {
+                hle.heap_start = a0;
+                hle.heap_size = a1;
+                hle.heap_ptr = a0;
+                hle.heap_end = a0.saturating_add(a1);
+                hle.heap_free.clear();
+            }
+            cpu.write_reg(2, 0);
+        }
+        "malloc3" => {
+            let size8 = (a0 + 7) & !7;
+            let total = size8.saturating_add(8);
+            let mut block = 0u32;
+            if let Some(i) = (0..hle.heap_free.len()).find(|&i| hle.heap_free[i].1 >= total) {
+                let (ba, bs) = hle.heap_free[i];
+                if bs >= total.saturating_add(16) {
+                    hle.heap_free[i] = (ba + total, bs - total);
+                } else {
+                    hle.heap_free.remove(i);
+                }
+                block = ba;
+            } else {
+                let p = hle.heap_ptr;
+                if p != 0 && p.saturating_add(total) <= hle.heap_end {
+                    hle.heap_ptr = p + total;
+                    block = p;
+                }
+            }
+            let ret = if block != 0 {
+                // Header em ret-4, no formato que 0x8002DEC4 espera: (words-1) unidades de 8.
+                mem.write_u32(block.wrapping_add(4), size8 / 8 + 1);
+                block.wrapping_add(8)
+            } else {
+                0
+            };
+            if hle.verbose && hle.calls.len() < 900 {
+                eprintln!(
+                    "[heap] malloc3(0x{:X}) -> 0x{:08X} (ptr=0x{:08X} end=0x{:08X})",
+                    size8, ret, hle.heap_ptr, hle.heap_end
+                );
+            }
+            cpu.write_reg(2, ret);
+        }
+        "free3" => {
+            let p = a0;
+            if p >= 8 {
+                let hdr = mem.read_u32(p.wrapping_sub(4));
+                if hdr > 1 {
+                    let size8 = (hdr - 1) & 0x1FFF_FFFF;
+                    let size8 = size8.wrapping_mul(8);
+                    hle.heap_free.push((p.wrapping_sub(8), size8.saturating_add(8)));
+                }
+            }
+            cpu.write_reg(2, 0);
+        }
+        "PoolAlloc" => {
+            let size8 = (a0 + 7) & !7;
+            let total = size8.saturating_add(8);
+            let mut block = 0u32;
+            if let Some(i) = (0..hle.heap_free.len()).find(|&i| hle.heap_free[i].1 >= total) {
+                let (ba, bs) = hle.heap_free[i];
+                if bs >= total.saturating_add(16) {
+                    hle.heap_free[i] = (ba + total, bs - total);
+                } else {
+                    hle.heap_free.remove(i);
+                }
+                block = ba;
+            } else {
+                let p = hle.heap_ptr;
+                if p != 0 && p.saturating_add(total) <= hle.heap_end {
+                    hle.heap_ptr = p + total;
+                    block = p;
+                }
+            }
+            let ret = if block != 0 {
+                mem.write_u32(block.wrapping_add(4), size8 / 8 + 1);
+                block.wrapping_add(8)
+            } else {
+                0
+            };
+            hle.pool_saved_heap = ret;
+            cpu.write_reg(2, ret);
+        }
+        "PoolFree" => {
+            let p = a0;
+            if p < 8 && hle.pool_saved_heap >= 8 {
+                // Alguns callers nao passam o ponteiro; usa o ultimo pool.
+                let p = hle.pool_saved_heap;
+                let hdr = mem.read_u32(p.wrapping_sub(4));
+                if hdr > 1 {
+                    let size8 = (hdr - 1).wrapping_mul(8);
+                    hle.heap_free.push((p.wrapping_sub(8), size8.saturating_add(8)));
+                }
+            } else if p >= 8 {
+                let hdr = mem.read_u32(p.wrapping_sub(4));
+                if hdr > 1 {
+                    let size8 = (hdr - 1).wrapping_mul(8);
+                    hle.heap_free.push((p.wrapping_sub(8), size8.saturating_add(8)));
+                }
+            }
+            hle.pool_saved_heap = 0;
+            cpu.write_reg(2, 0);
+        }
+        "LoadImage" => {
+            // LoadImage(RECT *rect, u_long *src): sobe a imagem para a VRAM.
+            // Lê o RECT da RAM, converte os words (2 pixels de 16 bits por word)
+            // e escreve direto na VRAM emulada.
+            let x = mem.read_u16(a0) as u32;
+            let y = mem.read_u16(a0.wrapping_add(2)) as u32;
+            let w = mem.read_u16(a0.wrapping_add(4)) as u32;
+            let h = mem.read_u16(a0.wrapping_add(6)) as u32;
+            // Ha um TIM do pack do titulo (o 3o, duplicata das paletas) cujo RECT
+            // sai com lixo (w=0x15E8) por ler uma entrada de merge nao inicializada.
+            // Nao deixa isso escrever um retangulo gigante e corromper a VRAM.
+            if w == 0 || h == 0 || w > 1024 || h > 512 || x > 1023 || y > 511 {
+                eprintln!(
+                    "[gpu] LoadImage invalido {}x{} -> ({},{}) ignorado (ra=0x{:08X} a0=0x{:08X} src=0x{:08X} d0={:08X} d1={:08X} d2={:08X} d3={:08X})",
+                    w, h, x, y, cpu.read_reg(31), a0, a1,
+                    mem.read_u32(a1),
+                    mem.read_u32(a1.wrapping_add(4)),
+                    mem.read_u32(a1.wrapping_add(8)),
+                    mem.read_u32(a1.wrapping_add(12))
+                );
+                cpu.write_reg(2, 0);
+                return;
+            }
+            let total = w.saturating_mul(h);
+            let mut pixels = Vec::with_capacity(total as usize);
+            let mut p = a1;
+            let mut left = total;
+            while left >= 1 {
+                let word = mem.read_u32(p);
+                pixels.push(word as u16);
+                left -= 1;
+                if left >= 1 {
+                    pixels.push((word >> 16) as u16);
+                    left -= 1;
+                }
+                p = p.wrapping_add(4);
+            }
+            mem.gpu.upload_rect(x, y, w, h, &pixels);
+            if hle.verbose {
+                eprintln!("[gpu] LoadImage {}x{} -> ({},{}) ra=0x{:08X}", w, h, x, y, cpu.read_reg(31));
+            }
+            cpu.write_reg(2, 0);
+        }
+        "PadRead" => {
+            // FUN_8002EB70(port, out): o jogo le os botoes em out+0x0C.
+            // (Bit 0x0800 = START, conforme o update do TITLE em 0x800ADA8C.)
+            // O jogo acumula tres campos distintos: +0x08 (pressed/borda),
+            // +0x0C (held) e +0x10 (released). Preencher so o +0x0C fazia o
+            // confirmar funcionar mas a navegacao (borda) nao.
+            let out = a1;
+            for k in 0..0x14u32 {
+                mem.write_u8(out.wrapping_add(k), 0);
+            }
+            // Evidencia no codigo recompilado (0x800B5080/0x800B53xx, 0x800AEC3C):
+            //   +0x0C & 0x20 = confirmar (Circulo), +0x0C & 0x40 = voltar (X)
+            //   +0x10 bits 12/14 = Up/Down da navegacao (D-pad, com repeticao)
+            // Borda/repeticao sao calculadas 1x por VSync (pad_tick), nao por
+            // chamada: PadRead e chamado em varios pontos no mesmo frame.
+            mem.write_u32(out.wrapping_add(8), hle.pad_buttons); // held
+            mem.write_u32(out.wrapping_add(12), hle.pad_pressed); // pressed (borda)
+            mem.write_u32(out.wrapping_add(16), hle.pad_repeat); // pressed + auto-repeat
+            cpu.write_reg(2, 1);
+        }
+        "GsDrawOt" => {
+            // Contorna o caminho de DMA/fila do driver (que ainda não está fiel):
+            // envia o "env" global (E1..E6) e depois todos os pacotes da OT passada
+            // diretamente para a GPU emulada.
+            let env = 0x800A_B2C4u32;
+            let h = mem.read_u32(env);
+            let cnt = (h >> 24) & 0xFF;
+            let mut p = env.wrapping_add(4);
+            for _ in 0..cnt {
+                let w = mem.read_u32(p);
+                mem.gpu.write_gp0(w);
+                p = p.wrapping_add(4);
+            }
+            let mut addr = mem.read_u32(a0.wrapping_add(0x10)) & 0x1FFF_FFFF;
+            let mut guard = 0u32;
+            while guard < 200_000 {
+                if addr == 0 || addr == 0x00FF_FFFF {
+                    break;
+                }
+                let header = mem.read_u32(0x8000_0000 | addr);
+                let count = (header >> 24) & 0xFF;
+                let next = header & 0x00FF_FFFF;
+                let mut q = addr.wrapping_add(4);
+                if count > 0 && hle.ot_dump < 16 {
+                    hle.ot_dump += 1;
+                    let mut s = String::new();
+                    let mut r = q;
+                    for _ in 0..count {
+                        s.push_str(&format!(" {:08X}", mem.read_u32(0x8000_0000 | (r & 0x1FFF_FFFF))));
+                        r = r.wrapping_add(4);
+                    }
+                    println!("[otpkt] tag=0x{:08X} cnt={} next=0x{:X} words:{}", header, count, next, s);
+                }
+                for _ in 0..count {
+                    let w = mem.read_u32(0x8000_0000 | q);
+                    mem.gpu.write_gp0(w);
+                    q = q.wrapping_add(4);
+                }
+                if next == 0x00FF_FFFF || next == 0 {
+                    break;
+                }
+                addr = next & 0x1FFF_FFFF;
+                guard += 1;
+            }
+            cpu.write_reg(2, 1);
+        }
+        "ClearOt" => {
+            // FUN_8003F810(base, n): limpeza/encadeamento da ordering table.
+            // No hardware real quem faz isso é o DMA OTC (canal 6). Como o driver do
+            // jogo não inicializou os ponteiros dos registradores DMA, fazemos aqui:
+            //   ot[0] = 0xFFFFFF
+            //   ot[i] = (endereço de ot[i-1]) & 0xFFFFFF   (i >= 1)
+            // Assim o DrawOTag, que começa na ÚLTIMA entrada, percorre todas até ot[0].
+            let base = if a0 >= 0x8000_0000 { a0 } else { 0x8000_0000 | (a0 & 0x1FFF_FFFF) };
+            let n = (a1 & 0xFFFF) as u32;
+            for i in 0..n {
+                let entry = base.wrapping_add(i.wrapping_mul(4));
+                let word = if i == 0 {
+                    0x00FF_FFFF
+                } else {
+                    base.wrapping_add((i - 1).wrapping_mul(4)) & 0x00FF_FFFF
+                };
+                mem.write_u32(entry, word);
+            }
+            cpu.write_reg(2, 1);
+        }
+        "CdInit" => cpu.write_reg(2, 1),
+        "CD_ready" => cpu.write_reg(2, 1),
+        // CD_sync devolve o status do comando de CD. Como as leituras sao
+        // sincronas no HLE, o comando ja terminou: 2 = "complete/data ready"
+        // (INT2). O libcd do jogo espera exatamente esse valor; devolver 0
+        // deixava o loader de overlay travado no estado 2 para sempre.
+        "CD_sync" => cpu.write_reg(2, 2),
+        "CdControl" | "CdControlF" | "CdControlB" => {
+            let com = a0 & 0xFF;
+            let mut p = [0u8; 8];
+            if a1 != 0 {
+                for (i, b) in p.iter_mut().enumerate() {
+                    *b = mem.read_u8(a1.wrapping_add(i as u32));
+                }
+            }
+            eprintln!("[cd] {} com=0x{:02X} param={:02X?}", name, com, p);
+            let in_ram = |x: u32| (0x8000_0000..0x8020_0000).contains(&x);
+            let write_buf = |mem: &mut Memory, addr: u32, data: &[u8]| {
+                if in_ram(addr) {
+                    for (i, b) in data.iter().enumerate() {
+                        mem.write_u8(addr.wrapping_add(i as u32), *b);
+                    }
+                }
+            };
+            match com {
+                0x02 => mem.cdxa.setloc(p[0], p[1], p[2]),
+                0x0D => {
+                    mem.cdxa.filter_file = p[0];
+                    mem.cdxa.filter_channel = p[1];
+                }
+                0x0E => mem.cdxa.mode = p[0],
+                0x15 | 0x16 => mem.cdxa.seek(),
+                0x06 | 0x1B => mem.cdxa.start_read(),
+                0x09 | 0x08 | 0x0A => mem.cdxa.pause(),
+                0x0B => mem.cdxa.muted = true,
+                0x0C => mem.cdxa.muted = false,
+                0x01 => {
+                    let st = mem.cdxa.status();
+                    write_buf(mem, a1, &[st]);
+                    write_buf(mem, a2, &[st]);
+                }
+                0x0F => {
+                    let m = mem.cdxa.mode;
+                    write_buf(mem, a1, &[m]);
+                    write_buf(mem, a2, &[m]);
+                }
+                0x10 => {
+                    let mut b = [0u8; 8];
+                    mem.cdxa.write_getlocl(&mut b);
+                    write_buf(mem, a1, &b);
+                    write_buf(mem, a2, &b);
+                }
+                0x11 => {
+                    let mut b = [0u8; 8];
+                    mem.cdxa.write_getlocp(&mut b);
+                    write_buf(mem, a1, &b);
+                    write_buf(mem, a2, &b);
+                }
+                _ => {}
+            }
+            cpu.write_reg(2, 1);
+        }
+        "CdRead" | "CdRead2" => {
+            eprintln!(
+                "[cd] {} a0={} a1=0x{:08X} a2=0x{:08X} a3=0x{:08X}",
+                name, a0, a1, a2, a3
+            );
+            cpu.write_reg(2, 1);
+        }
+        "CdReadSync" => cpu.write_reg(2, 0),
+        "CdSearchFile" => cpu.write_reg(2, 1),
+        _ => cpu.write_reg(2, 0),
+    }
+}
+
+struct FileHandle {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+/// Pedido de leitura de CD enfileirado. A copia para a RAM so acontece no
+/// momento de disparar o callback (FIFO), como no hardware real.
+#[derive(Debug, Clone, Copy)]
+pub struct ReadReq {
+    pub lba: u32,
+    pub dest: u32,
+    pub size: u32,
+    pub cb: u32,
+    pub arg: u32,
+}
+
+pub struct Hle {
+    pub files: Vec<(String, Vec<u8>)>,    pub iso_files: Vec<DiscFile>,
+    pub disc_path: String,
+    fds: Vec<Option<FileHandle>>,
+    pub next_event: i32,
+    pub heap_start: u32,
+    pub heap_size: u32,
+    pub heap_ptr: u32,
+    pub heap_end: u32,
+    pub loaded_overlay_end: u32,
+    pub pool_saved_heap: u32,
+    /// Blocos livres do heap: (inicio, tamanho). Usado por free3/PoolFree para
+    /// NAO reutilizar memoria que ainda esta alocada (ex.: a fonte carregada
+    /// logo apos um PoolAlloc). Sem isso, um PoolFree resetava o bump pointer e
+    /// a proxima alocacao passava por cima do buffer da fonte.
+    pub heap_free: Vec<(u32, u32)>,
+    pub ot_dump: u32,
+    pub vsync: u32,
+    /// Callback de VBlank registrado pelo jogo (VSyncCallback / InterruptCallback).
+    pub vblank_cb: u32,
+    pub calls: Vec<String>,
+    pub verbose: bool,
+    pub call_read_cb: bool,
+    pub use_lifted: bool,
+    pub lifted_calls: u64,
+    /// Estado atual do controle (word que o jogo le em PadRead+0x0C).
+    pub pad_buttons: u32,
+    /// Estado do pad no frame anterior (para bordas pressed/released).
+    pub prev_pad: u32,
+    /// Bordas de subida do frame atual (calculadas em pad_tick).
+    pub pad_pressed: u32,
+    /// Bordas + auto-repeat (usado pela navegacao de menu).
+    pub pad_repeat: u32,
+    /// Frames que cada bit esta segurado.
+    pub pad_hold: [u16; 16],
+    /// Enderecos distintos de funcoes geradas efetivamente chamadas.
+    pub lifted_addrs: std::collections::BTreeSet<u32>,
+    /// Enderecos forcados a cair no interpretador (diagnostico/bisect).
+    pub lift_skip: std::collections::HashSet<u32>,
+    /// Overlay carregado em 0x800AD450 (0xFFFF = desconhecido/EXE).
+    pub overlay_id: u32,
+    pub cb_all: bool,
+    /// Callbacks de leitura de CD pendentes. No jogo real eles rodam na
+    /// interrupcao do CD (depois do ReadById retornar); aqui disparamos no
+    /// proximo VSync / consulta de CdReadSync / CdBusy.
+    pub cb_queue: VecDeque<(u32, u32)>,
+    /// Fila FIFO de leituras de CD pendentes (copia+overlay no disparo).
+    pub read_queue: VecDeque<ReadReq>,
+    /// Ultimos ReadById (id, dest, size, cb) para diagnostico de crash.
+    pub last_reads: VecDeque<(u32, u32, u32, u32)>,
+    pub cb_frames: Vec<([u32; 32], u32)>,
+    pub cb_depth: u32,
+    pub cb_fired: u64,
+    /// Instante (cpu.instructions) em que o proximo callback pode rodar.
+    pub cb_at: u64,
+}
+
+impl Hle {
+    /// Chamar 1x por VSync com o estado segurado atual do pad.
+    pub fn pad_tick(&mut self, now: u32) {
+        const DELAY: u16 = 20; // frames ate comecar a repetir
+        const RATE: u16 = 6; // intervalo da repeticao
+        self.prev_pad = self.pad_buttons;
+        self.pad_buttons = now;
+        self.pad_pressed = now & !self.prev_pad;
+        let mut rep = self.pad_pressed;
+        for b in 0..16 {
+            if now & (1 << b) != 0 {
+                self.pad_hold[b] = self.pad_hold[b].saturating_add(1);
+                let h = self.pad_hold[b];
+                if h > DELAY && (h - DELAY) % RATE == 0 {
+                    rep |= 1 << b;
+                }
+            } else {
+                self.pad_hold[b] = 0;
+            }
+        }
+        self.pad_repeat = rep;
+    }
+
+    pub fn new(files: Vec<(String, Vec<u8>)>, iso_files: Vec<DiscFile>, disc_path: String) -> Self {
+        Self {
+            files,
+            iso_files,
+            disc_path,
+            fds: vec![None, None, None],
+            next_event: 1,
+            heap_start: 0,
+            heap_size: 0,
+            heap_ptr: 0,
+            heap_end: 0,
+            loaded_overlay_end: 0x800A_D450,
+            pool_saved_heap: 0,
+        heap_free: Vec::new(),
+            ot_dump: 0,
+            vsync: 0,
+        vblank_cb: 0,
+            calls: Vec::new(),
+            verbose: true,
+            call_read_cb: std::env::var("NO_READ_CB").is_err(),
+            use_lifted: std::env::var("USE_LIFTED").is_ok(),
+            lifted_calls: 0,
+            pad_buttons: std::env::var("PAD_BUTTONS")
+                .ok()
+                .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0),
+            prev_pad: 0,
+            pad_pressed: 0,
+            pad_repeat: 0,
+            pad_hold: [0; 16],
+            lifted_addrs: std::collections::BTreeSet::new(),
+            lift_skip: std::env::var("LIFT_SKIP")
+                .ok()
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|x| {
+                            u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            overlay_id: 0xFFFF,
+            cb_all: std::env::var("CB_ALL").is_ok(),
+            cb_queue: VecDeque::new(),
+            read_queue: VecDeque::new(),
+            last_reads: VecDeque::new(),
+            cb_frames: Vec::new(),
+            cb_depth: 0,
+            cb_fired: 0,
+            cb_at: 0,
+        }
+    }
+
+    /// Detecta qual overlay o loader acabou de colocar em 0x800AD450 pelo LBA.
+    pub fn detect_overlay(&mut self, lba: u32) {
+        self.overlay_id = crate::generated::OVERLAYS
+            .iter()
+            .find(|&&(_, l, _, _)| l == lba)
+            .map(|&(id, _, _, _)| id)
+            .unwrap_or(0xFFFF);
+        if self.verbose {
+            eprintln!("[ovl] LBA {} -> overlay {}", lba, self.overlay_id);
+        }
+    }
+
+    fn find_iso(&self, name: &str) -> Option<DiscFile> {
+        let norm = Self::normalize(name);
+        self.iso_files
+            .iter()
+            .find(|f| Self::normalize(&f.name) == norm)
+            .cloned()
+    }
+
+    fn read_lba(&self, lba: u32, size: u32) -> Vec<u8> {
+        match iso::read_lba(&self.disc_path, lba, size) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("[cd] erro lendo LBA {} ({}): {}", lba, size, e);
+                vec![0; size as usize]
+            }
+        }
+    }
+
+    fn write_cdlfile(&self, mem: &mut Memory, addr: u32, lba: u32, size: u32, name: &str) {
+        let l = lba + 150;
+        let m = l / (75 * 60);
+        let s = (l / 75) % 60;
+        let f = l % 75;
+        let bcd = |v: u32| (((v / 10) << 4) | (v % 10)) as u8;
+        mem.write_u8(addr, bcd(m));
+        mem.write_u8(addr + 1, bcd(s));
+        mem.write_u8(addr + 2, bcd(f));
+        mem.write_u8(addr + 3, 0);
+        mem.write_u32(addr + 4, size);
+        let mut name_buf = [0u8; 16];
+        for (i, b) in name.bytes().take(15).enumerate() {
+            name_buf[i] = b;
+        }
+        for i in 0..16 {
+            mem.write_u8(addr + 8 + i as u32, name_buf[i]);
+        }
+    }
+
+    fn copy_to_ram(&self, mem: &mut Memory, dest: u32, data: &[u8], size: u32) {
+        let n = (size as usize).min(data.len());
+        for i in 0..n {
+            mem.write_u8(dest.wrapping_add(i as u32), data[i]);
+        }
+    }
+
+    /// Completa UM pedido de leitura da fila: copia os dados agora e devolve
+    /// (callback, arg) para ser disparado. Chamado nos fire points de CD.
+    pub fn service_read(&mut self, mem: &mut Memory) -> Option<(u32, u32)> {
+        let req = self.read_queue.pop_front()?;
+        let data = self.read_lba(req.lba, req.size);
+        self.copy_to_ram(mem, req.dest, &data, req.size);
+        if req.dest == 0x800A_D450 {
+            self.detect_overlay(req.lba);
+        }
+        eprintln!(
+            "[cb-fire] ReadById dest=0x{:08X} size={} cb=0x{:08X} arg={} (fila={})",
+            req.dest,
+            req.size,
+            req.cb,
+            req.arg,
+            self.read_queue.len()
+        );
+        Some((req.cb, req.arg))
+    }
+
+    /// Proximo callback pendente: primeiro os callbacks ja prontos, depois
+    /// completa uma leitura FIFO (copiando na hora) e devolve o callback dela.
+    pub fn next_pending(&mut self, mem: &mut Memory) -> Option<(u32, u32)> {
+        if let Some(x) = self.cb_queue.pop_front() {
+            return Some(x);
+        }
+        self.service_read(mem)
+    }
+
+    fn normalize(path: &str) -> String {
+        let mut s = path.trim().to_ascii_uppercase();
+        if let Some(p) = s.strip_prefix("CDROM:") {
+            s = p.to_string();
+        }
+        s = s.replace('/', "\\");
+        if let Some(p) = s.strip_prefix('\\') {
+            s = p.to_string();
+        }
+        if let Some(p) = s.strip_suffix(";1") {
+            s = p.to_string();
+        }
+        s
+    }
+
+    fn open(&mut self, path: &str) -> u32 {
+        let norm = Self::normalize(path);
+        let found = self
+            .files
+            .iter()
+            .find(|(name, _)| Self::normalize(name) == norm)
+            .map(|(_, data)| data.clone());
+        match found {
+            Some(data) => {
+                let fd = if let Some(i) = self.fds.iter().position(|f| f.is_none()) {
+                    i
+                } else {
+                    self.fds.push(None);
+                    self.fds.len() - 1
+                };
+                self.fds[fd] = Some(FileHandle { data, pos: 0 });
+                (fd + 3) as u32
+            }
+            None => 0xFFFF_FFFF,
+        }
+    }
+
+    fn read(&mut self, fd: u32, dst: u32, len: u32, mem: &mut Memory) -> u32 {
+        let idx = fd as usize;
+        if idx < 3 || idx >= self.fds.len() + 3 {
+            return 0xFFFF_FFFF;
+        }
+        let idx = idx - 3;
+        if let Some(Some(h)) = self.fds.get_mut(idx) {
+            let avail = h.data.len().saturating_sub(h.pos);
+            let n = (len as usize).min(avail);
+            for i in 0..n {
+                mem.write_u8(dst.wrapping_add(i as u32), h.data[h.pos + i]);
+            }
+            h.pos += n;
+            n as u32
+        } else {
+            0xFFFF_FFFF
+        }
+    }
+
+    fn lseek(&mut self, fd: u32, offset: i32, whence: u32) -> u32 {
+        let idx = fd as usize;
+        if idx < 3 || idx >= self.fds.len() + 3 {
+            return 0xFFFF_FFFF;
+        }
+        let idx = idx - 3;
+        if let Some(Some(h)) = self.fds.get_mut(idx) {
+            let base = match whence {
+                0 => 0i64,
+                1 => h.pos as i64,
+                2 => h.data.len() as i64,
+                _ => 0,
+            };
+            let np = (base + offset as i64).max(0) as usize;
+            h.pos = np.min(h.data.len());
+            h.pos as u32
+        } else {
+            0xFFFF_FFFF
+        }
+    }
+
+    fn close(&mut self, fd: u32) -> u32 {
+        let idx = fd as usize;
+        if idx >= 3 && idx < self.fds.len() + 3 {
+            self.fds[idx - 3] = None;
+            0
+        } else {
+            0xFFFF_FFFF
+        }
+    }
+}
+
+pub fn handle_bios(vec: u8, func: u8, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut Hle) {
+    let a0 = cpu.read_reg(4);
+    let a1 = cpu.read_reg(5);
+    let a2 = cpu.read_reg(6);
+    let name = format!("{:02X}:{:02X}", vec, func);
+    if hle.verbose && hle.calls.len() < 500 {
+        hle.calls.push(name.clone());
+        eprintln!(
+            "[bios] {} a0=0x{:08X} a1=0x{:08X} a2=0x{:08X} pc=0x{:08X}",
+            name, a0, a1, a2, cpu.pc
+        );
+    }
+
+    match (vec, func) {
+        (0xA0, 0x39) => {
+            hle.heap_start = a0;
+            hle.heap_size = a1;
+            hle.heap_ptr = a0;
+            hle.heap_end = a0.saturating_add(a1);
+            cpu.write_reg(2, 0);
+        }
+        (0xA0, 0x70) | (0xA0, 0x72) => cpu.write_reg(2, 0),
+        (0xA0, 0x44) => cpu.write_reg(2, 0), // FlushCache
+        (0xA0, 0x49) => {
+            if hle.verbose {
+                eprintln!("[gpu] GPU_cw(0x{:08X})", a0);
+            }
+            cpu.write_reg(2, 0);
+        }
+        (0xA0, 0xAB) | (0xA0, 0xAC) => cpu.write_reg(2, 0),
+        (0xB0, 0x08) => {
+            let id = hle.next_event;
+            hle.next_event += 1;
+            cpu.write_reg(2, id as u32);
+        }
+        (0xB0, 0x09) => cpu.write_reg(2, 0),
+        (0xB0, 0x0B) => cpu.write_reg(2, 1), // TestEvent: pronto
+        (0xB0, 0x0C) => cpu.write_reg(2, 1), // EnableEvent
+        (0xB0, 0x0A) => cpu.write_reg(2, a0), // WaitEvent: simula evento entregue
+        (0xB0, 0x07) => cpu.write_reg(2, 0), // DeliverEvent
+        (0xB0, 0x32) => {
+            let path = mem.read_cstring(a0, 256);
+            let fd = hle.open(&path);
+            if hle.verbose {
+                eprintln!("[bios] open({}) -> fd 0x{:08X}", path, fd);
+            }
+            cpu.write_reg(2, fd);
+        }
+        (0xB0, 0x33) => {
+            let r = hle.lseek(a0, a1 as i32, a2);
+            cpu.write_reg(2, r);
+        }
+        (0xB0, 0x34) => {
+            let r = hle.read(a0, a1, a2, mem);
+            cpu.write_reg(2, r);
+        }
+        (0xB0, 0x35) => cpu.write_reg(2, a2), // write fake
+        (0xB0, 0x36) => {
+            let r = hle.close(a0);
+            cpu.write_reg(2, r);
+        }
+        (0xB0, 0x42) | (0xB0, 0x43) => cpu.write_reg(2, 0),
+        (0xB0, 0x5B) | (0xC0, 0x0A) => cpu.write_reg(2, 0),
+        (0xB0, 0x17) | (0xB0, 0x18) | (0xB0, 0x19) => cpu.write_reg(2, 0),
+        (0xC0, 0x02) | (0xC0, 0x03) => cpu.write_reg(2, 0),
+        (0xB0, 0x12) | (0xB0, 0x13) | (0xB0, 0x15) => cpu.write_reg(2, 1),
+        (0xB0, 0x4A) | (0xB0, 0x4B) | (0xB0, 0x4C) => cpu.write_reg(2, 0),
+        (0xB0, 0x4E) | (0xB0, 0x4F) | (0xB0, 0x50) | (0xB0, 0x5C) | (0xB0, 0x5D) => {
+            cpu.write_reg(2, 0)
+        }
+        _ => {
+            if hle.verbose {
+                eprintln!("[bios] desconhecido {} -> 0", name);
+            }
+            cpu.write_reg(2, 0);
+        }
+    }
+}

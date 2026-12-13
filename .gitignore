@@ -1,0 +1,35 @@
+# build
+/target/
+
+# disco e EXE do jogo (nunca versionar)
+/assets/
+*.bin
+*.iso
+*.cue
+
+# ferramentas externas, backups e lixo
+/thirdparty/
+/lixo-naruto/
+/fix/
+*.zip
+*.patch
+
+# analise (scripts, dumps e logs)
+/analysis/
+/ghidra_scripts/
+
+# docs locais (nao versionados por enquanto)
+/docs/
+*.md
+/.gitignore_old
+
+# python
+__pycache__/
+*.pyc
+
+# runtime / editor / sistema
+/.sentry-native/
+/.vscode/
+/.idea/
+Thumbs.db
+.DS_Store

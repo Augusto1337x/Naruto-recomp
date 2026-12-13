@@ -1,0 +1,12 @@
+[package]
+name = "naruto_recomp"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+byteorder = "1.5"
+log = "0.4"
+env_logger = "0.11"
+# Biblioteca leve para janela, áudio e renderização 2D rápida na fase inicial
+macroquad = "0.4"
+cpal = "0.15"
