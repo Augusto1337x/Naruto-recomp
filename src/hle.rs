@@ -267,9 +267,12 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
             let fsize = mem.read_u32(table.wrapping_add(id.wrapping_mul(8)).wrapping_add(4));
             if lba > 0 && lba < 0x10000 && fsize > 0 && fsize < 0x20_0000 {
                 let sp = cpu.read_reg(29);
-                // Só o loader do MENU (0x800B39F0) usa o argumento (índice do
-                // próximo chunk). Os loaders de pack/overlay ignoram-no.
-                let cb_arg = if a3 >= 0x800B_0000 {
+                // O callback do overlay loader (0x8002DD80) usa a0 = ID do
+                // modulo para calcular o tamanho e mover o heap (gp+0x168).
+                // O loader passa o ID no 5o argumento (pilha). Sem isso, o
+                // callback usa ID 0, o heap para em 0x800C8450 e os packs do
+                // board (id 1447) sobrescrevem o overlay 1.
+                let cb_arg = if a3 >= 0x800B_0000 || a3 == 0x8002_DD80 {
                     mem.read_u32(sp.wrapping_add(0x10))
                 } else {
                     0
@@ -288,7 +291,11 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                     if has_cb {
                         hle.cb_queue.push_back((a3, cb_arg));
                         hle.cb_fired += 1;
-                        hle.cb_at = cpu.instructions.saturating_add(5000);
+                        // Overlay ja' foi copiado de forma sincrona: o callback
+                        // (que atualiza gp+0x168, o fim do modulo/heap) roda ja'
+                        // na proxima instrucao. Antes eram +5000 instrucoes, e o
+                        // jogo chamava set_from_end com o heap velho.
+                        hle.cb_at = cpu.instructions;
                         eprintln!(
                             "[cb-queue] overlay id={} dest=0x{:08X} size={} cb=0x{:08X}",
                             id, a1, a2, a3
@@ -354,8 +361,24 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
             }
             cpu.write_reg(2, 0)
         }
-        "CdBusy" => cpu.write_reg(2, if hle.read_queue.is_empty() { 0 } else { 1 }),
+        "CdBusy" => cpu.write_reg(
+            2,
+            if hle.read_queue.is_empty() && hle.cb_queue.is_empty() {
+                0
+            } else {
+                1
+            },
+        ),
         "InitHeap3" => {
+            if std::env::var("LOG_HEAP").is_ok() {
+                eprintln!(
+                    "[heap] InitHeap3 a0=0x{:08X} a1=0x{:08X} ra=0x{:08X} pc=0x{:08X}",
+                    a0,
+                    a1,
+                    cpu.read_reg(31),
+                    cpu.pc
+                );
+            }
             // PsyQ InitHeap3 retorna imediatamente se addr==0 ou size==0 (no-op).
             if a0 != 0 && a1 != 0 {
                 hle.heap_start = a0;
@@ -1023,6 +1046,15 @@ pub fn handle_bios(vec: u8, func: u8, cpu: &mut CpuContext, mem: &mut Memory, hl
 
     match (vec, func) {
         (0xA0, 0x39) => {
+            if std::env::var("LOG_HEAP").is_ok() {
+                eprintln!(
+                    "[heap] BIOS A0:39 a0=0x{:08X} a1=0x{:08X} ra=0x{:08X} pc=0x{:08X}",
+                    a0,
+                    a1,
+                    cpu.read_reg(31),
+                    cpu.pc
+                );
+            }
             hle.heap_start = a0;
             hle.heap_size = a1;
             hle.heap_ptr = a0;

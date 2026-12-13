@@ -147,6 +147,11 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     let mut spu_active_max = 0usize;
     let log_disp = std::env::var("LOG_DISP").is_ok();
     let dump_state3 = std::env::var("DUMP_STATE3").is_ok();
+    let log_heap = std::env::var("LOG_HEAP").is_ok();
+    let force_state: u32 = std::env::var("FORCE_STATE")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
     let mut last_disp_vs = 0u32;
     // Diagnostico de som (Fase 1.2): LOG_SND=1 conta execucoes de 0x80047920,
     // observa escritas em 0x8007CBA4 e mudancas na tabela 0x80066E5C.
@@ -966,12 +971,25 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 }
             }
             0x8004_E858 => seq_stop += 1,
+            0x8002_DE60 if log_heap => {
+                println!(
+                    "[heap] set_from_end a0=0x{:08X} vsync={} instr={}",
+                    cpu.regs[4], hle.vsync, i
+                );
+            }
+            0x8002_DE94 if log_heap => {
+                let base = mem.read_u32(0x800A_2918);
+                let size = mem.read_u32(0x800A_291C);
+                println!(
+                    "[heap] reset_from_stored base=0x{:08X} size=0x{:08X} vsync={} instr={}",
+                    base, size, hle.vsync, i
+                );
+            }
             0x800A_F18C => p51_upd_af18c += 1,
             0x8002_C030 => p51_upd_c030 += 1,
             0x8002_C19C => p51_upd_c19c += 1,
             0x8003_73F8 => {
-                intr_cb_calls += 1;
-                if seq_log_budget > 0 {
+                intr_cb_calls += 1;                if seq_log_budget > 0 {
                     seq_log_budget -= 1;
                     println!(
                         "[InterruptCallback] irq={} func=0x{:08X} vsync={}",
@@ -1416,6 +1434,15 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 last_vsync = hle.vsync;
                 hle.pad_tick(sh.pad.load(Ordering::Relaxed));
                 sh.vsync.store(hle.vsync, Ordering::Relaxed);
+                // FORCE_STATE=N: forca o alvo de estado (diagnostico do BOARD,
+                // como o force_board.lua do PCSX). Mantem 2 jogadores.
+                if force_state != 0
+                    && hle.vsync > 2500
+                    && mem.read_u32(0x8006_D760) != force_state
+                {
+                    mem.write_u32(0x8006_D75C, force_state);
+                    mem.write_u8(0x8007_0EA0, 2);
+                }
                 // Limita cada frame do jogo a ~60 Hz. Sem isso o jogo chama
                 // VSync(0) em loop e roda em 2x+. NO_PACE=1 desliga o limite
                 // (diagnostico: rodar o mais rapido possivel).
@@ -1577,8 +1604,7 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                     g.copy_from_slice(&fb_buf);
                 }
                 if log_p51 {
-                    let obj = mem.read_u32(0x800B_1E5C);
-                    if obj != 0
+                    let obj = mem.read_u32(0x800B_1E5C);                    if obj != 0
                         && mem.read_u16(obj.wrapping_add(0x1064)) == 51
                         && hle.vsync.wrapping_sub(p51_last_vs) >= 60
                     {
