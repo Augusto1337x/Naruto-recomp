@@ -140,7 +140,13 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                         // Callback de VBlank do motor de som (0x80047920):
                         // marca o flag que faz 0x8002E458 processar o SEQ e
                         // fazer key-on das vozes do SPU (BGM de titulo/menu).
-                        hle.cb_queue.push_back((0x8004_7920, 0));
+                        // DESLIGADO por padrao: validado em 2026-12-12 que, ao
+                        // entrar no menu, o jogo trava em 0x80047F40 (motor de
+                        // som) e o vsync congela. Use SEQ_VBLANK_CB=1 para
+                        // reativar durante a investigacao da BGM.
+                        if std::env::var("SEQ_VBLANK_CB").is_ok() {
+                            hle.cb_queue.push_back((0x8004_7920, 0));
+                        }
                     }
                     if hle.vsync == 1900 || hle.vsync == 2300 {
                         mem.gpu.order_dump = true;

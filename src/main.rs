@@ -136,6 +136,10 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     let mut next_tick = std::time::Instant::now();
     let mut last_audio = std::time::Instant::now();
     let mut audio_acc: f64 = 0.0;
+    // Diagnostico de FPS (Fase 1.1): LOG_FPS=1 imprime a cada 60 vsyncs.
+    let log_fps = std::env::var("LOG_FPS").is_ok();
+    let mut fps_vsync = 0u32;
+    let mut fps_t = std::time::Instant::now();
     if has_window {
         for v in 0..65536usize {
             let r5 = (v as u32) & 31;
@@ -963,7 +967,7 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 "[progresso] {} instr, pc=0x{:08X}, estado={}, vsync={}, gpu={} (rect={}, poly={}), {}, pool=0x{:08X}, tdata=0x{:08X}, build={}, sort={}, dbuf={}, ot.head=0x{:08X}, drawbuf=0x{:08X}",
                 i, cpu.pc, cur_state, hle.vsync, gpu_cmds, gpu_rects, gpu_polys, logo, pool_base, tdata, title_build, title_sort, dbuf, ot_head, drawbuf
             );
-            let snd_vt = mem.read_u32(0x8007_CB48);
+            let snd_vt = mem.read_u32(0x8006_CB48);
             eprintln!(
                 "[p] instr={} pc=0x{:08X} st={} vs={} xa_lba={} xa_on={} xa_dec={} snd=0x{:08X}",
                 i,
@@ -1283,6 +1287,21 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 }
                 if let Ok(mut g) = sh.fb.lock() {
                     g.copy_from_slice(&fb_buf);
+                }
+                if log_fps {
+                    let dv = hle.vsync.wrapping_sub(fps_vsync);
+                    if dv >= 60 {
+                        let dt = fps_t.elapsed().as_secs_f64();
+                        println!(
+                            "[fps] vsync={} dt={:.3}s fps={:.2} estado={}",
+                            hle.vsync,
+                            dt,
+                            dv as f64 / dt,
+                            mem.read_u32(0x8006_D760)
+                        );
+                        fps_vsync = hle.vsync;
+                        fps_t = std::time::Instant::now();
+                    }
                 }
             }
         }

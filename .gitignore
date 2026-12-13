@@ -21,6 +21,9 @@
 # docs locais (nao versionados por enquanto)
 /docs/
 *.md
+
+# atalho local
+/Jogar Naruto.bat
 /.gitignore_old
 
 # python
