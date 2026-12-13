@@ -2192,8 +2192,13 @@ async fn window_loop() {
                 .unwrap_or(120);
             let st = shared.state.load(Ordering::Relaxed);
             let vs = shared.vsync.load(Ordering::Relaxed);
+            // AUTO_ADV_KEY=800: usa START (como o jogador que pula a cena).
+            let adv_key: u32 = std::env::var("AUTO_ADV_KEY")
+                .ok()
+                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0x0020);
             if st == 7 && vs > 3000 && (vs % adv_rate) < 3 {
-                pad |= 0x0020; // ○: avanca o dialogo automaticamente
+                pad |= adv_key; // ○: avanca o dialogo automaticamente
             }
             if st == 3 && vs > 3000 && (vs % 300) < 3 {
                 pad |= 0x0800; // START no board
