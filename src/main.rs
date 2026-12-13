@@ -169,6 +169,9 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     let log_disp = std::env::var("LOG_DISP").is_ok();
     let dump_state3 = std::env::var("DUMP_STATE3").is_ok();
     let log_heap = std::env::var("LOG_HEAP").is_ok();
+    let log_area = std::env::var("LOG_DRAWAREA").is_ok();
+    let mut last_area = mem.gpu.draw_area;
+    let mut last_addr_off = mem.gpu.draw_offset;
     let log_pad = std::env::var("LOG_PAD").is_ok();
     let mut pad_ret_pending = 0u32;
     let mut pad_ret_armed = false;
@@ -1408,6 +1411,26 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 }
             }
         }
+        if log_area {
+            let a = mem.gpu.draw_area;
+            let o = mem.gpu.draw_offset;
+            if a != last_area || o != last_addr_off {
+                let bad = if a.2 < a.0 || a.3 < a.1 { " BAD" } else { "" };
+                let src = match mem.gpu.cur_src {
+                    1 => "dma",
+                    2 => "bloco",
+                    _ => "mmio",
+                };
+                println!(
+                    "[area]{} area={:?} off={:?} E3=0x{:08X} E4=0x{:08X} E5=0x{:08X} src={} pc=0x{:08X} vsync={} instr={}",
+                    bad,
+                    a, o, mem.gpu.last_e3, mem.gpu.last_e4, mem.gpu.last_e5,
+                    src, cpu.last_pc, hle.vsync, i
+                );
+                last_area = a;
+                last_addr_off = o;
+            }
+        }
         if log_p51 {
             let obj = mem.read_u32(0x800B_1E5C);
             if obj != 0 {
@@ -2095,6 +2118,11 @@ async fn window_loop() {
     let auto_seq = std::env::var("AUTO_SEQ").is_ok();
     let mut seq_vs: u32 = 0;
     let auto_confirm = std::env::var("AUTO_CONFIRM").is_ok();
+    let auto_confirm2 = std::env::var("AUTO_CONFIRM2").is_ok();
+    let confirm_len: u32 = std::env::var("AUTO_CONFIRM_LEN")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
     let mut confirm_menu_vs: u32 = 0;
     let mut confirm_at: Option<u32> = None;
 
@@ -2260,7 +2288,15 @@ async fn window_loop() {
                     confirm_at = Some(vs);
                 }
                 if let Some(p) = confirm_at {
-                    if vs < p.saturating_add(3) {
+                    if vs < p.saturating_add(confirm_len) {
+                        pad |= 0x0020;
+                    }
+                    // AUTO_CONFIRM2: novo O 3s depois, para a tela de
+                    // configuracao de controles que aparece apos o menu.
+                    if auto_confirm2
+                        && vs >= p.saturating_add(180)
+                        && vs < p.saturating_add(180 + confirm_len)
+                    {
                         pad |= 0x0020;
                     }
                 }

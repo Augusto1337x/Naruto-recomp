@@ -17,6 +17,9 @@ pub struct Gpu {
     pub display_latched: (u32, u32, u32, u32),
     pub gp1_05: (u32, u32),
     pub gp1_08: u32,
+    pub last_e3: u32,
+    pub last_e4: u32,
+    pub last_e5: u32,
     pub dma_madr: u32,
     pub dma_bcr: u32,
     pub commands: u64,
@@ -32,7 +35,18 @@ pub struct Gpu {
     pub words_dma: u64,
     pub words_block: u64,
     pub words_direct: u64,
-    cur_src: u8,
+    pub cur_src: u8,
+    /// Endereco RAM da palavra GP0 em processamento (0 = escrita direta/MMIO).
+    pub cur_addr: u32,
+    /// No' da lista encadeada (DMA tipo 2) sendo percorrido.
+    pub cur_node: u32,
+    /// Setado quando um comando E3/E4 deixou a area de desenho invalida
+    /// (min > max) -- sinal de pacote corrompido/lixo interpretado como GP0.
+    pub area_bad: bool,
+    pub trace_area: bool,
+    /// Area valida anterior ao ultimo E3 (para SANITIZE_GP0 poder voltar).
+    pub area_pre_e3: (u32, u32, u32, u32),
+    pub sanitize_area: bool,
     pub dma_calls: u64,
     pub dma_nodes: u64,
     pub dma_stop_end: u64,
@@ -107,6 +121,9 @@ impl Gpu {
             display_latched: (0, 0, 640, 480),
             gp1_05: (0, 0),
             gp1_08: 0,
+            last_e3: 0,
+            last_e4: 0,
+            last_e5: 0,
             dma_madr: 0,
             dma_bcr: 0,
             commands: 0,
@@ -123,6 +140,12 @@ impl Gpu {
             words_block: 0,
             words_direct: 0,
             cur_src: 0,
+            cur_addr: 0,
+            cur_node: 0,
+            area_bad: false,
+            trace_area: std::env::var("LOG_DRAWAREA").is_ok(),
+            area_pre_e3: (0, 0, 1023, 511),
+            sanitize_area: std::env::var("SANITIZE_GP0").is_ok(),
             dma_calls: 0,
             dma_nodes: 0,
             dma_stop_end: 0,
@@ -254,6 +277,7 @@ impl Gpu {
                 );
             }
             self.dma_nodes += 1;
+            self.cur_node = addr as u32;
             let mut p = addr + 4;
             for _ in 0..count {
                 if p + 4 > ram.len() {
@@ -262,7 +286,18 @@ impl Gpu {
                 let word = u32::from_le_bytes([
                     ram[p], ram[p + 1], ram[p + 2], ram[p + 3],
                 ]);
+                self.cur_addr = p as u32;
                 self.write_gp0(word);
+                if self.area_bad {
+                    self.area_bad = false;
+                    if self.trace_area {
+                        println!(
+                            "[area-bad] via DMA: chamada={} node=0x{:08X} header=0x{:08X} palavra=@0x{:08X} ultimo_cmd=0x{:02X}",
+                            self.dma_calls, self.cur_node, header, self.cur_addr, self.last_cmd
+                        );
+                        dump_ram(ram, self.cur_addr as usize, 64, 32);
+                    }
+                }
                 p += 4;
             }
             if next == 0x00FF_FFFF {
@@ -291,7 +326,18 @@ impl Gpu {
             let word = u32::from_le_bytes([
                 ram[p], ram[p + 1], ram[p + 2], ram[p + 3],
             ]);
+            self.cur_addr = p as u32;
             self.write_gp0(word);
+            if self.area_bad {
+                self.area_bad = false;
+                if self.trace_area {
+                    println!(
+                        "[area-bad] via BLOCO: palavra=@0x{:08X} ultimo_cmd=0x{:02X}",
+                        self.cur_addr, self.last_cmd
+                    );
+                    dump_ram(ram, self.cur_addr as usize, 64, 32);
+                }
+            }
             p += 4;
         }
         self.cur_src = 0;
@@ -638,18 +684,22 @@ impl Gpu {
                 );
             }
             0xE3 => {
+                self.last_e3 = self.gp0[0];
+                self.area_pre_e3 = self.draw_area;
                 let x = self.gp0[0] & 0x3FF;
                 let y = (self.gp0[0] >> 10) & 0x1FF;
                 self.draw_area.0 = x;
                 self.draw_area.1 = y;
             }
             0xE4 => {
+                self.last_e4 = self.gp0[0];
                 let x = self.gp0[0] & 0x3FF;
                 let y = (self.gp0[0] >> 10) & 0x1FF;
                 self.draw_area.2 = x;
                 self.draw_area.3 = y;
             }
             0xE5 => {
+                self.last_e5 = self.gp0[0];
                 let x = (self.gp0[0] & 0x7FF) as i32;
                 let y = ((self.gp0[0] >> 11) & 0x7FF) as i32;
                 self.draw_offset = (
@@ -658,6 +708,21 @@ impl Gpu {
                 );
             }
             _ => {}
+        }
+        if cmd == 0xE4 {
+            // O E3 sozinho deixa a area transitoriamente "ao contrario" quando o
+            // jogo alterna entre os bancos de VRAM (0..239 <-> 256..495). O teste
+            // definitivo so' faz sentido depois do E4 (canto inferior direito).
+            let (x0, y0, x1, y1) = self.draw_area;
+            if x1 < x0 || y1 < y0 {
+                self.area_bad = true;
+                if self.sanitize_area {
+                    // SANITIZE_GP0: comando de area vindo de lixo (pacote
+                    // corrompido). Mantem a area anterior valida em vez de
+                    // deixar a GPU sem desenhar nada.
+                    self.draw_area = self.area_pre_e3;
+                }
+            }
         }
         if cmd != 0x00 {
             self.last_cmd = cmd as u8;
@@ -1089,6 +1154,19 @@ impl Gpu {
         }
         Ok(())
     }
+}
+
+fn dump_ram(ram: &[u8], addr: usize, before: usize, after: usize) {
+    let lo = addr.saturating_sub(before);
+    let hi = (addr + after).min(ram.len());
+    let mut line = String::new();
+    let mut i = lo;
+    while i + 4 <= hi {
+        let w = u32::from_le_bytes([ram[i], ram[i + 1], ram[i + 2], ram[i + 3]]);
+        line.push_str(&format!("{:08X} ", w));
+        i += 4;
+    }
+    println!("[area-bad] ram[0x{:X}..0x{:X}] {}", lo, hi, line);
 }
 
 fn gp0_length(cmd: u32, first: u32) -> usize {
