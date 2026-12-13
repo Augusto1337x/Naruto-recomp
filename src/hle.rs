@@ -554,13 +554,6 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
             cpu.write_reg(2, 0);
         }
         "PadRead" => {
-            if std::env::var("LOG_PAD").is_ok() {
-                eprintln!(
-                    "[pad] PadRead a0={} a1=0x{:08X} a2=0x{:08X} held=0x{:04X} pressed=0x{:04X} state={} vsync={}",
-                    a0, a1, a2, hle.pad_buttons, hle.pad_pressed,
-                    mem.read_u32(0x8006_D760), hle.vsync
-                );
-            }
             // FUN_8002EB70(port, out): o jogo le os botoes em out+0x0C.
             // (Bit 0x0800 = START, conforme o update do TITLE em 0x800ADA8C.)
             // O jogo acumula tres campos distintos: +0x08 (pressed/borda),
@@ -580,6 +573,13 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
             } else {
                 (0, 0, 0)
             };
+            if std::env::var("LOG_PAD").is_ok() {
+                eprintln!(
+                    "[pad] PadRead a0={} held=0x{:04X} pressed=0x{:04X} repeat=0x{:04X} state={} vsync={}",
+                    a0, held, pressed, repeat,
+                    mem.read_u32(0x8006_D760), hle.vsync
+                );
+            }
             // Evidencia no codigo recompilado (0x800B5080/0x800B53xx, 0x800AEC3C):
             //   +0x0C & 0x20 = confirmar (Circulo), +0x0C & 0x40 = voltar (X)
             //   +0x10 bits 12/14 = Up/Down da navegacao (D-pad, com repeticao)
