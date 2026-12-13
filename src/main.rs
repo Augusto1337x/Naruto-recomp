@@ -1971,6 +1971,13 @@ fn window_conf() -> macroquad::prelude::Conf {
 
 fn setup_audio(shared: Arc<Shared>) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+    // NO_AUDIO=1: nao abre o dispositivo. Serve so' para os meus runs de
+    // diagnostico nao disputarem o audio com o jogo do usuario. Sem a variavel,
+    // nada muda.
+    if std::env::var("NO_AUDIO").is_ok() {
+        eprintln!("[audio] desligado por NO_AUDIO=1");
+        return None;
+    }
     let host = cpal::default_host();
     let device = host.default_output_device()?;
     let supported = device.default_output_config().ok()?;
