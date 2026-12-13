@@ -172,6 +172,12 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     let log_p51 = std::env::var("LOG_P51").is_ok();
     let mut p51_last_vs = 0u32;
     let mut p51_ret_pending = 0u32;
+    let mut p51_1078_last = 0u32;
+    let mut p51_1078_init = false;
+    let mut p51_dump_vs = 0u32;
+    let mut p51_upd_af18c: u64 = 0;
+    let mut p51_upd_c030: u64 = 0;
+    let mut p51_upd_c19c: u64 = 0;
     // Armado so para ra != 0 (callbacks usam 0xDEAD0000).
     let mut p51_ret_armed = false;
     if has_window {
@@ -657,12 +663,12 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                     cpu.regs[31], s, ws
                 );
             }
-            // Audio pausado: o PRESTG espera todos os canais de sequencia
-            // (libss) ficarem livres antes de iniciar a cena. Como o sequenciador
-            // sonoro nao completa a BGM do menu, o status do handle fica 1 para
-            // sempre. Enquanto o audio estiver pausado, reportamos "parado"
-            // apenas no estado 7 (PRESTG), sem pular nenhuma cena/texto.
-            0x8004_A9D8 => {
+            // HACK antigo (opt-in via SND_OVERRIDE=1): forca SsIsEos() a 0 nos
+            // estados de jogo. Foi criado quando a BGM estava muda e o PRESTG
+            // esperava o fim de sequencias que nunca terminavam. Com o SEQ
+            // funcionando (2026-12-12) ele pode prender o stream (sub 21/51),
+            // entao fica desligado por padrao.
+            0x8004_A9D8 if std::env::var("SND_OVERRIDE").is_ok() => {
                 let state = mem.read_u32(0x8006_D760);
                 if matches!(state, 2 | 3 | 4 | 7 | 8 | 9) {
                     let idx = cpu.regs[4] as i32;
@@ -952,6 +958,9 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 }
             }
             0x8004_E858 => seq_stop += 1,
+            0x800A_F18C => p51_upd_af18c += 1,
+            0x8002_C030 => p51_upd_c030 += 1,
+            0x8002_C19C => p51_upd_c19c += 1,
             0x8003_73F8 => {
                 intr_cb_calls += 1;
                 if seq_log_budget > 0 {
@@ -1329,6 +1338,24 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 }
             }
         }
+        if log_p51 {
+            let obj = mem.read_u32(0x800B_1E5C);
+            if obj != 0 {
+                let a = obj.wrapping_add(0x1078);
+                let v = mem.read_u32(a);
+                if !p51_1078_init {
+                    p51_1078_init = true;
+                    p51_1078_last = v;
+                }
+                if v != p51_1078_last {
+                    println!(
+                        "[p51] +1078: 0x{:08X} -> 0x{:08X} @pc=0x{:08X} vsync={} instr={}",
+                        p51_1078_last, v, cpu.last_pc, hle.vsync, i
+                    );
+                    p51_1078_last = v;
+                }
+            }
+        }
         if log_p51 && p51_ret_armed && cpu.pc == p51_ret_pending {
             println!(
                 "[p51] ret 2C12C v0={} (0x{:08X}) vsync={} instr={}",
@@ -1474,7 +1501,7 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                         p51_last_vs = hle.vsync;
                         let f1078 = mem.read_u32(obj.wrapping_add(0x1078));
                         println!(
-                            "[p51] stall vsync={} xa_lba={} xa_on={} xa_dec={} obj=0x{:08X} +1078=0x{:08X} busy(2c12c)={} instr={}",
+                            "[p51] stall vsync={} xa_lba={} xa_on={} xa_dec={} obj=0x{:08X} +1078=0x{:08X} busy(2c12c)={} instr={} upd(af18c={},c030={},c19c={})",
                             hle.vsync,
                             mem.cdxa.current_lba,
                             mem.cdxa.reading,
@@ -1482,8 +1509,37 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                             obj,
                             f1078,
                             if f1078 != 0 { 1 } else { 0 },
-                            i
+                            i,
+                            p51_upd_af18c,
+                            p51_upd_c030,
+                            p51_upd_c19c
                         );
+                        if hle.vsync.wrapping_sub(p51_dump_vs) >= 240 {
+                            p51_dump_vs = hle.vsync;
+                            let st = obj.wrapping_add(0x1078);
+                            let w4 = mem.read_u32(st.wrapping_add(4));
+                            let h8 = mem.read_u16(st.wrapping_add(8));
+                            let cur = (
+                                mem.read_u16(st.wrapping_add(0xA)),
+                                mem.read_u16(st.wrapping_add(0xC)),
+                                mem.read_u16(st.wrapping_add(0xE)),
+                            );
+                            let tgt = (
+                                mem.read_u16(st.wrapping_add(0x10)),
+                                mem.read_u16(st.wrapping_add(0x12)),
+                                mem.read_u16(st.wrapping_add(0x14)),
+                            );
+                            let step = (
+                                mem.read_u16(st.wrapping_add(0x16)),
+                                mem.read_u16(st.wrapping_add(0x18)),
+                                mem.read_u16(st.wrapping_add(0x1A)),
+                            );
+                            let flags = mem.read_u8(st.wrapping_add(0x1C));
+                            println!(
+                                "[p51] fade: state=0x{:08X} w4=0x{:08X} h8={} cur={:?} tgt={:?} step={:?} flags=0x{:02X}",
+                                f1078, w4, h8, cur, tgt, step, flags
+                            );
+                        }
                     }
                 }
                 if log_snd {
@@ -1926,9 +1982,13 @@ async fn window_loop() {
         // AUTO_ADVANCE: pressiona START periodicamente no pre-estagio/board,
         // para reproduzir o "apertar start" do jogador apos a cena aparecer.
         if std::env::var("AUTO_ADVANCE").is_ok() && force_pad.is_none() {
+            let adv_rate: u32 = std::env::var("AUTO_ADV_RATE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(120);
             let st = shared.state.load(Ordering::Relaxed);
             let vs = shared.vsync.load(Ordering::Relaxed);
-            if st == 7 && vs > 3000 && (vs % 120) < 3 {
+            if st == 7 && vs > 3000 && (vs % adv_rate) < 3 {
                 pad |= 0x0020; // ○: avanca o dialogo automaticamente
             }
             if st == 3 && vs > 3000 && (vs % 300) < 3 {
