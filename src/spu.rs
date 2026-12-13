@@ -30,6 +30,8 @@ pub struct Spu {
     pub key_on_nonzero: u64,
     pub last_nonzero_mask: u32,
     pub key_off_count: u64,
+    /// Diagnostico: key-ons por voz (24).
+    pub kon_by_voice: [u64; 24],
     pub last_key_mask: u32,
     pub last_pitch: u16,
     pub dma_dst_min: u32,
@@ -56,6 +58,10 @@ pub struct Spu {
     old: [i16; VOICES],
     older: [i16; VOICES],
     keyed: [bool; VOICES],
+    /// Diagnostico: frame (aprox.) em que a voz nasceu / recebeu key-off.
+    on_frame: [u32; VOICES],
+    off_frame: [u32; VOICES],
+    note_logs: u32,
     endx: u32,
     /// Amostras estéreo empilhadas aguardando o consumidor de áudio.
     pub out: Vec<i16>,
@@ -73,6 +79,7 @@ impl Spu {
             key_on_nonzero: 0,
             last_nonzero_mask: 0,
             key_off_count: 0,
+            kon_by_voice: [0; 24],
             last_key_mask: 0,
             last_pitch: 0,
             dma_dst_min: 0xFFFF_FFFF,
@@ -97,6 +104,9 @@ impl Spu {
             old: [0; VOICES],
             older: [0; VOICES],
             keyed: [false; VOICES],
+            on_frame: [0; VOICES],
+            off_frame: [0; VOICES],
+            note_logs: 0,
             endx: 0,
             out: Vec::new(),
         }
@@ -116,13 +126,23 @@ impl Spu {
         v * 8
     }
 
+    fn sync_endx(&mut self) {
+        // ENDX (0x1D9C/0x1D9E) e' lido pelo jogo para saber se a voz terminou.
+        // Mantemos as duas metades no banco de registradores para que leituras
+        // de 16 e 32 bits funcionem.
+        self.regs[0xCE] = (self.endx & 0xFFFF) as u16;
+        self.regs[0xCF] = ((self.endx >> 16) & 0xFF) as u16;
+    }
+
     fn key_on(&mut self, low: u32, high: u32) {
         let mask = low | (high << 16);
         self.last_key_mask = mask;
         self.endx &= !mask;
+        self.sync_endx();
         for v in 0..VOICES {
             if mask & (1 << v) != 0 {
                 self.start_voice(v);
+                self.kon_by_voice[v] += 1;
             }
         }
         self.key_on_count += 1;
@@ -148,6 +168,7 @@ impl Spu {
         for v in 0..VOICES {
             if mask & (1 << v) != 0 && self.phase[v] != PHASE_OFF {
                 self.phase[v] = PHASE_RELEASE;
+                self.off_frame[v] = (self.samples_total / 735) as u32;
             }
         }
         self.key_off_count += 1;
@@ -186,6 +207,8 @@ impl Spu {
         self.old[v] = 0;
         self.older[v] = 0;
         self.keyed[v] = true;
+        self.on_frame[v] = (self.samples_total / 735) as u32;
+        self.off_frame[v] = 0;
         self.load_block(v);
     }
 
@@ -233,6 +256,7 @@ impl Spu {
         if flags & 0x01 != 0 {
             // Loop end
             self.endx |= 1 << v;
+            self.sync_endx();
             if flags & 0x02 != 0 {
                 // End+Mute: volta para o loop e silencia
                 self.addr[v] = self.loop_addr[v];
@@ -282,6 +306,25 @@ impl Spu {
                     self.env[v] = 0;
                     self.phase[v] = PHASE_OFF;
                     self.keyed[v] = false;
+                    if std::env::var("LOG_NOTE").is_ok() && self.note_logs < 200 {
+                        self.note_logs += 1;
+                        let f = (self.samples_total / 735) as u32;
+                        let on = self.on_frame[v];
+                        let off = self.off_frame[v];
+                        eprintln!(
+                            "[note] v={} on={} off={} die={} total={} pos_off={} start=0x{:05X} pitch={} a1=0x{:04X} a2=0x{:04X}",
+                            v,
+                            on,
+                            off,
+                            f,
+                            f.saturating_sub(on),
+                            if off != 0 { f.saturating_sub(off) } else { u32::MAX },
+                            self.addr[v],
+                            self.regs[Self::voice_start(v) + 2],
+                            self.regs[Self::voice_start(v) + 4],
+                            self.regs[Self::voice_start(v) + 5]
+                        );
+                    }
                 }
             }
             _ => {}
@@ -399,11 +442,30 @@ impl Spu {
             }
         }
         let reg = phys - SPU_BASE;
+        let lo16 = (val & 0xFFFF) as u32;
+        let hi16 = ((val >> 16) & 0xFFFF) as u32;
         match reg {
-            0x188 => self.key_on(self.regs[0xC4] as u32, 0),
-            0x18A => self.key_on(0, (self.regs[0xC5] as u32) & 0xFF),
-            0x18C => self.key_off(self.regs[0xC6] as u32, 0),
-            0x18E => self.key_off(0, (self.regs[0xC7] as u32) & 0xFF),
+            // Key-on: 0x1D88 = vozes 0-15 e 0x1D8A = vozes 16-23. Um `sw` em
+            // 0x1D88 escreve as duas metades de uma vez: precisa acionar as 24
+            // vozes (antes so' a metade baixa era acionada, entao as vozes
+            // 16-23 nunca nasciam e os SFX/BGM que o libspu alocava la' sumiam).
+            0x188 => {
+                let high = if width >= 4 { hi16 & 0xFF } else { 0 };
+                self.key_on(lo16, high);
+            }
+            0x18A => self.key_on(0, lo16 & 0xFF),
+            // Key-off: mesmo par (0x1D8C / 0x1D8E).
+            0x18C => {
+                let high = if width >= 4 { hi16 & 0xFF } else { 0 };
+                self.key_off(lo16, high);
+            }
+            0x18E => self.key_off(0, lo16 & 0xFF),
+            // ENDX (0x1D9C/0x1D9E): escrever limpa os flags das 24 vozes.
+            0x19C => {
+                self.endx = 0;
+                self.regs[0xCE] = 0;
+                self.regs[0xCF] = 0;
+            }
             0x1AA => {
                 if self.log < 80 {
                     self.log += 1;
@@ -443,9 +505,6 @@ impl Spu {
 
     pub fn read(&self, phys: u32) -> u32 {
         if let Some(idx) = Self::reg_index(phys) {
-            if (SPU_BASE + 0xD9C..SPU_BASE + 0xDA0).contains(&phys) {
-                return self.endx & 0xFFFF;
-            }
             let lo = self.regs[idx] as u32;
             let hi = if idx + 1 < self.regs.len() {
                 self.regs[idx + 1] as u32

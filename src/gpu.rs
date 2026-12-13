@@ -524,17 +524,34 @@ impl Gpu {
                 if std::env::var("LOG_DMA_BLOCK").is_ok() {
                     let xy = self.gp0.get(1).copied().unwrap_or(0);
                     let wh = self.gp0.get(2).copied().unwrap_or(0);
-                    eprintln!(
-                        "[upload] addr=0x{:X} src={} dst=({},{}) wh=({},{}) recebidas={}",
-                        self.cur_addr,
-                        self.cur_src,
-                        xy & 0x3FF,
-                        (xy >> 16) & 0x1FF,
-                        wh & 0xFFFF,
-                        wh >> 16,
-                        self.gp0.len()
-                    );
-                } else if self.upload_count <= 40 {
+                    let dx = xy & 0x3FF;
+                    let dy = (xy >> 16) & 0x1FF;
+                    let dw = wh & 0xFFFF;
+                    let dh = wh >> 16;
+                    // CLUTs do board (256x1): mostra a fonte que chegou do DMA.
+                    if std::env::var("LOG_CLUT").is_ok() && dh <= 1 && dw >= 128 {
+                        let nz = self.gp0.iter().skip(3).filter(|w| **w != 0).count();
+                        let first: Vec<String> = self
+                            .gp0
+                            .iter()
+                            .skip(3)
+                            .take(4)
+                            .map(|w| format!("{:08X}", w))
+                            .collect();
+                        eprintln!(
+                            "[clut] dst=({},{}) wh=({},{}) addr=0x{:X} palavras_nao_zero={}/{} [{}]",
+                            dx,
+                            dy,
+                            dw,
+                            dh,
+                            self.cur_addr,
+                            nz,
+                            self.gp0.len().saturating_sub(3),
+                            first.join(" ")
+                        );
+                    }
+                }
+                if self.upload_count <= 40 {
                     let xy = self.gp0.get(1).copied().unwrap_or(0);
                     let wh = self.gp0.get(2).copied().unwrap_or(0);
                     println!(

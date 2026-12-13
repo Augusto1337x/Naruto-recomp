@@ -170,6 +170,14 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     let dump_state3 = std::env::var("DUMP_STATE3").is_ok();
     let log_heap = std::env::var("LOG_HEAP").is_ok();
     let log_area = std::env::var("LOG_DRAWAREA").is_ok();
+    // LOG_VBHIST=1: histograma de callbacks de VBlank por frame.
+    let log_vbhist = std::env::var("LOG_VBHIST").is_ok();
+    let log_vozes = std::env::var("LOG_VOZES").is_ok();
+    let mut vb_last0: u64 = 0;
+    let mut vb_last1: u64 = 0;
+    let mut vb_hist0 = [0u64; 9];
+    let mut vb_hist1 = [0u64; 9];
+    let mut vb_frames: u64 = 0;
     let mut last_area = mem.gpu.draw_area;
     let mut last_addr_off = mem.gpu.draw_offset;
     let log_pad = std::env::var("LOG_PAD").is_ok();
@@ -1507,6 +1515,58 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
             if hle.vsync != last_vsync {
                 last_vsync = hle.vsync;
                 mem.gpu.cur_vsync = hle.vsync;
+                // LOG_VBHIST=1: histograma de chamadas de callback por frame.
+                // LOG_VOZES=1: key-ons por voz + volumes da BGM.
+                if log_vbhist || log_vozes {
+                    let h0 = *hle.cb_hits.get(&0x8004_D728).unwrap_or(&0);
+                    let h1 = *hle.cb_hits.get(&0x8001_205C).unwrap_or(&0);
+                    let d0 = (h0 - vb_last0).min(8) as usize;
+                    let d1 = (h1 - vb_last1).min(8) as usize;
+                    vb_last0 = h0;
+                    vb_last1 = h1;
+                    vb_hist0[d0] += 1;
+                    vb_hist1[d1] += 1;
+                    vb_frames += 1;
+                    if vb_frames % 300 == 0 {
+                        if log_vbhist {
+                            println!(
+                                "[vbhist] frames={} intr0(0x8004D728)={:?} vbcb(0x8001205C)={:?} ptr[0x8006D134]=0x{:08X} ptr[0x8006D138]=0x{:08X}",
+                                vb_frames,
+                                vb_hist0,
+                                vb_hist1,
+                                mem.read_u32(0x8006_D134),
+                                mem.read_u32(0x8006_D138)
+                            );
+                        }
+                        if log_vozes {
+                            println!("[vozes] kon por voz: {:?}", mem.spu.kon_by_voice);
+                            let vr: Vec<String> = (0..4)
+                                .map(|v| {
+                                    let b = v * 8;
+                                    format!(
+                                        "v{}:vol=0x{:04X}/0x{:04X} pitch=0x{:04X} a1=0x{:04X} a2=0x{:04X}",
+                                        v,
+                                        mem.spu.regs[b],
+                                        mem.spu.regs[b + 1],
+                                        mem.spu.regs[b + 2],
+                                        mem.spu.regs[b + 4],
+                                        mem.spu.regs[b + 5]
+                                    )
+                                })
+                                .collect();
+                            println!(
+                                "[vols] main=0x{:04X}/0x{:04X} eon=0x{:06X} ctrl=0x{:04X} rvb=0x{:04X}/0x{:04X} {}",
+                                mem.spu.regs[0xC0],
+                                mem.spu.regs[0xC1],
+                                mem.spu.regs[0xC8] as u32,
+                                mem.spu.regs[0xD5],
+                                mem.spu.regs[0xE0],
+                                mem.spu.regs[0xE1],
+                                vr.join(" ")
+                            );
+                        }
+                    }
+                }
                 hle.pad_tick(sh.pad.load(Ordering::Relaxed));
                 sh.vsync.store(hle.vsync, Ordering::Relaxed);
                 // FORCE_STATE=N: forca o alvo de estado (diagnostico do BOARD,

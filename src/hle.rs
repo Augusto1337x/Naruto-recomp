@@ -179,7 +179,9 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
         "VSyncCallback" => {
             // PsyQ: registra o callback de VBlank. Guardamos para disparar 1x/frame.
             hle.vblank_cb = a0;
-            eprintln!("[vbreg] VSyncCallback a0=0x{:08X}", a0);
+            if std::env::var("LOG_INTR").is_ok() {
+                eprintln!("[vbreg] VSyncCallback a0=0x{:08X}", a0);
+            }
             cpu.write_reg(2, 1);
         }
         "InterruptCallback" => {
@@ -191,7 +193,9 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                 hle.intr_cbs[irq] = a1;
             }
             if hle.verbose {
+                if std::env::var("LOG_INTR").is_ok() {
                 eprintln!("[intr] InterruptCallback irq={} func=0x{:08X}", irq, a1);
+            }
             }
             cpu.write_reg(2, 0);
         }
@@ -384,7 +388,9 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                 hle.cb_queue.push_back((a0, 0));
                 hle.cb_fired += 1;
                 hle.cb_at = cpu.instructions.saturating_add(5000);
-                eprintln!("[cb-fire] WaitRead cb=0x{:08X}", a0);
+                if std::env::var("LOG_CD").is_ok() {
+                    eprintln!("[cb-fire] WaitRead cb=0x{:08X}", a0);
+                }
             }
             cpu.write_reg(2, 0)
         }
@@ -671,7 +677,9 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                     *b = mem.read_u8(a1.wrapping_add(i as u32));
                 }
             }
-            eprintln!("[cd] {} com=0x{:02X} param={:02X?}", name, com, p);
+            if std::env::var("LOG_CD").is_ok() {
+                eprintln!("[cd] {} com=0x{:02X} param={:02X?}", name, com, p);
+            }
             let in_ram = |x: u32| (0x8000_0000..0x8020_0000).contains(&x);
             let write_buf = |mem: &mut Memory, addr: u32, data: &[u8]| {
                 if in_ram(addr) {
@@ -767,7 +775,8 @@ pub struct Hle {
     pub vsync: u32,
     /// Callback de VBlank registrado pelo jogo (VSyncCallback / InterruptCallback).
     pub vblank_cb: u32,
-    /// Callbacks por fonte de interrupcao registrados via InterruptCallback
+    /// Contador de chamadas por endereco de callback de VBlank (diagnostico).
+    pub cb_hits: std::collections::HashMap<u32, u64>,
     /// (indice 0 = VBlank). Disparados pela fila `vblank_queue`.
     pub intr_cbs: [u32; 16],
     /// Callbacks de VBlank a executar no proximo passo da CPU, com contexto
@@ -850,6 +859,7 @@ impl Hle {
             ot_dump: 0,
             vsync: 0,
             vblank_cb: 0,
+            cb_hits: std::collections::HashMap::new(),
             intr_cbs: [0; 16],
             vblank_queue: VecDeque::new(),
             calls: Vec::new(),
