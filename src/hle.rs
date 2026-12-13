@@ -355,8 +355,8 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                     hle.cb_fired += 1;
                     hle.cb_at = cpu.instructions.saturating_add(5000);
                     eprintln!(
-                        "[cd-queue] ReadById id={} lba={} dest=0x{:08X} size={} cb=0x{:08X} arg={}",
-                        id, lba, a1, a2, a3, cb_arg
+                        "[cd-queue] ReadById id={} lba={} dest=0x{:08X} size={} cb=0x{:08X} arg={} pc=0x{:08X}",
+                        id, lba, a1, a2, a3, cb_arg, cpu.last_pc
                     );
                 }
                 if a1 >= 0x800A_D450 {

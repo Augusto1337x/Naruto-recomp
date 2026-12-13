@@ -46,6 +46,17 @@ pub struct Gpu {
     pub trace_area: bool,
     /// Area valida anterior ao ultimo E3 (para SANITIZE_GP0 poder voltar).
     pub area_pre_e3: (u32, u32, u32, u32),
+    /// Ultima area que era geometricamente valida (min <= max).
+    pub last_valid_area: (u32, u32, u32, u32),
+    /// Historico curto dos pacotes executados: (primeira palavra, endereco RAM).
+    pub hist: Vec<(u32, u32)>,
+    /// Ultimas palavras escritas direto em GP0 pela CPU (MMIO).
+    pub mmio_hist: Vec<u32>,
+    /// Estado da transferencia VRAM->CPU (GP0 C0h) para leitura de volta via DMA.
+    pub read_origin: (u32, u32),
+    pub read_size: (u32, u32),
+    pub read_cursor: u32,
+    pub readback_count: u64,
     pub sanitize_area: bool,
     pub dma_calls: u64,
     pub dma_nodes: u64,
@@ -146,6 +157,13 @@ impl Gpu {
             trace_area: std::env::var("LOG_DRAWAREA").is_ok()
                 || std::env::var("SANITIZE_GP0").is_ok(),
             area_pre_e3: (0, 0, 1023, 511),
+            last_valid_area: (0, 0, 1023, 511),
+            hist: Vec::new(),
+            mmio_hist: Vec::new(),
+            read_origin: (0, 0),
+            read_size: (1, 1),
+            read_cursor: 0,
+            readback_count: 0,
             sanitize_area: std::env::var("SANITIZE_GP0").is_ok(),
             dma_calls: 0,
             dma_nodes: 0,
@@ -215,6 +233,12 @@ impl Gpu {
     }
 
     pub fn write_gp0(&mut self, word: u32) {
+        if self.cur_src == 0 {
+            self.mmio_hist.push(word);
+            if self.mmio_hist.len() > 12 {
+                self.mmio_hist.remove(0);
+            }
+        }
         match self.cur_src {
             1 => self.words_dma += 1,
             2 => self.words_block += 1,
@@ -317,9 +341,35 @@ impl Gpu {
         self.cur_src = 0;
     }
 
-    pub fn process_block(&mut self, ram: &[u8], start: u32, words: usize) {
-        self.cur_src = 2;
+    pub fn process_block(&mut self, ram: &[u8], start: u32, words: usize) {        self.cur_src = 2;
         let mut p = (start & 0x1F_FFFF) as usize;
+        if std::env::var("LOG_DMA_BLOCK").is_ok() {
+            let mut w = [0u32; 8];
+            for (k, slot) in w.iter_mut().enumerate() {
+                let a = p + k * 4;
+                if a + 4 <= ram.len() {
+                    *slot = u32::from_le_bytes([ram[a], ram[a + 1], ram[a + 2], ram[a + 3]]);
+                }
+            }
+            let mut before = [0u32; 4];
+            for (k, slot) in before.iter_mut().enumerate() {
+                let a = p.saturating_sub(16) + k * 4;
+                if a + 4 <= ram.len() {
+                    *slot = u32::from_le_bytes([ram[a], ram[a + 1], ram[a + 2], ram[a + 3]]);
+                }
+            }
+            eprintln!(
+                "[dma-block] start=0x{:08X} words={} pend={} pend_cmd=0x{:02X} pend_len={} mmio={:08X?} before={:08X?} first={:08X?}",
+                start,
+                words,
+                self.gp0.len(),
+                self.gp0.first().map(|w| w >> 24).unwrap_or(0),
+                self.gp0_len,
+                self.mmio_hist,
+                before,
+                w
+            );
+        }
         for _ in 0..words {
             if p + 4 > ram.len() {
                 break;
@@ -344,10 +394,52 @@ impl Gpu {
         self.cur_src = 0;
     }
 
+    /// GPU -> RAM: copia a area marcada por GP0(C0h) da VRAM para a RAM.
+    /// Chamado quando a CHCR indica direcao "para a RAM" (bit 0 = 0).
+    pub fn read_back(&mut self, ram: &mut [u8], start: u32, words: usize) {
+        let (ox, oy) = self.read_origin;
+        let w = self.read_size.0.max(1);
+        let h = self.read_size.1.max(1);
+        let total = (w * h) as u32;
+        let mut p = (start & 0x1F_FFFF) as usize;
+        if std::env::var("LOG_DMA_BLOCK").is_ok() {
+            eprintln!(
+                "[readback-dma] dest=0x{:08X} words={} origem=({},{}) wh=({},{})",
+                start, words, ox, oy, w, h
+            );
+        }
+        for _ in 0..words {
+            if p + 4 > ram.len() {
+                break;
+            }
+            let mut word = 0u32;
+            for k in 0..2 {
+                let n = self.read_cursor;
+                self.read_cursor += 1;
+                let c = if n < total {
+                    let x = ox + (n % w);
+                    let y = oy + (n / w);
+                    self.vram[Self::idx(x, y)]
+                } else {
+                    0
+                };
+                word |= (c as u32) << (k * 16);
+            }
+            ram[p..p + 4].copy_from_slice(&word.to_le_bytes());
+            p += 4;
+        }
+    }
+
     fn execute(&mut self) {
         let cmd = self.gp0[0] >> 24;
         self.commands += 1;
         self.op_count[cmd as usize] += 1;
+        if self.trace_area {
+            self.hist.push((self.gp0[0], self.cur_addr));
+            if self.hist.len() > 16 {
+                self.hist.remove(0);
+            }
+        }
         if cmd == 0x00 && self.last_cmd != 0x00 {
             self.desync_after[self.last_cmd as usize] += 1;
             if self.desync_prints < 12 {
@@ -385,7 +477,20 @@ impl Gpu {
             }
             0xA0 => {
                 self.upload_count += 1;
-                if self.upload_count <= 40 {
+                if std::env::var("LOG_DMA_BLOCK").is_ok() {
+                    let xy = self.gp0.get(1).copied().unwrap_or(0);
+                    let wh = self.gp0.get(2).copied().unwrap_or(0);
+                    eprintln!(
+                        "[upload] addr=0x{:X} src={} dst=({},{}) wh=({},{}) recebidas={}",
+                        self.cur_addr,
+                        self.cur_src,
+                        xy & 0x3FF,
+                        (xy >> 16) & 0x1FF,
+                        wh & 0xFFFF,
+                        wh >> 16,
+                        self.gp0.len()
+                    );
+                } else if self.upload_count <= 40 {
                     let xy = self.gp0.get(1).copied().unwrap_or(0);
                     let wh = self.gp0.get(2).copied().unwrap_or(0);
                     println!(
@@ -423,9 +528,29 @@ impl Gpu {
                     }
                 }
             }
+            0xC0..=0xDF => {
+                // VRAM -> CPU: guarda a origem/tamanho. Os pixels saem pelo
+                // DMA GPU->RAM (read_back), nao pelo FIFO de comandos.
+                self.readback_count += 1;
+                if self.gp0.len() >= 3 {
+                    let xy = self.gp0[1];
+                    let wh = self.gp0[2];
+                    self.read_origin = (xy & 0x3FF, (xy >> 16) & 0x1FF);
+                    self.read_size = ((wh & 0xFFFF).max(1), ((wh >> 16) & 0x1FF).max(1));
+                    self.read_cursor = 0;
+                    if std::env::var("LOG_DMA_BLOCK").is_ok() {
+                        eprintln!(
+                            "[readback] origem=({},{}) wh=({},{})",
+                            self.read_origin.0,
+                            self.read_origin.1,
+                            self.read_size.0,
+                            self.read_size.1
+                        );
+                    }
+                }
+            }
             0x60..=0x7F => {
-                self.rect_count += 1;
-                if cmd & 0x04 != 0 {
+                self.rect_count += 1;                if cmd & 0x04 != 0 {
                     *self.combos.entry(self.draw_mode & 0x3FF).or_insert(0) += 1;
                     self.depth_hist[((self.draw_mode >> 7) & 3) as usize] += 1;
                     if let Some(w2) = self.gp0.get(2) {
@@ -717,16 +842,30 @@ impl Gpu {
             let (x0, y0, x1, y1) = self.draw_area;
             if x1 < x0 || y1 < y0 {
                 self.area_bad = true;
+                if self.trace_area {
+                    let hs: Vec<String> = self
+                        .hist
+                        .iter()
+                        .map(|(w, a)| format!("{:08X}@0x{:X}", w, a))
+                        .collect();
+                    println!("[area-bad] historico: {}", hs.join(" "));
+                }
                 if self.sanitize_area {
                     // SANITIZE_GP0: comando de area vindo de lixo (pacote
-                    // corrompido). Mantem a area anterior valida em vez de
+                    // corrompido). Volta para a ultima area valida em vez de
                     // deixar a GPU sem desenhar nada.
                     println!(
                         "[area-bad] E3/E4 invertidos ignorados: area={:?} -> mantida {:?}",
-                        (x0, y0, x1, y1), self.area_pre_e3
+                        (x0, y0, x1, y1), self.last_valid_area
                     );
-                    self.draw_area = self.area_pre_e3;
+                    self.draw_area = self.last_valid_area;
                 }
+            }
+        }
+        if cmd == 0xE3 || cmd == 0xE4 || cmd == 0xE5 {
+            let (x0, y0, x1, y1) = self.draw_area;
+            if x1 >= x0 && y1 >= y0 {
+                self.last_valid_area = self.draw_area;
             }
         }
         if cmd != 0x00 {

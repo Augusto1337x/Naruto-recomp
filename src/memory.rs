@@ -172,23 +172,51 @@ impl Memory {
                     let madr = self.gpu.dma_madr;
                     let bcr = self.gpu.dma_bcr;
                     let mode = (val >> 9) & 3;
-                    let ram = &self.ram;
-                    match mode {
-                        // Sync mode 0: manual/block (BCR low 16 = words)
-                        0 => {
-                            let words = (bcr & 0xFFFF) as usize;
-                            self.gpu
-                                .process_block(ram, madr, if words == 0 { 0x10000 } else { words });
+                    // Bit 0 da CHCR = direcao: 1 = RAM->GPU (comandos/pixels),
+                    // 0 = GPU->RAM (leitura de VRAM, usada por StoreImage).
+                    let to_ram = val & 1 == 0;
+                    if std::env::var("LOG_DMA_BLOCK").is_ok() {
+                        eprintln!(
+                            "[dma] mode={} chcr=0x{:08X} bcr=0x{:08X} madr=0x{:08X} dir={}",
+                            mode,
+                            val,
+                            bcr,
+                            madr,
+                            if to_ram { "gpu->ram" } else { "ram->gpu" }
+                        );
+                    }
+                    let words = |bcr: u32, mode: u32| -> usize {
+                        match mode {
+                            // Sync mode 0: manual/block (BCR low 16 = words)
+                            0 => {
+                                let w = (bcr & 0xFFFF) as usize;
+                                if w == 0 { 0x10000 } else { w }
+                            }
+                            // Sync mode 1: request (block size * block count)
+                            1 => {
+                                let size = (bcr & 0xFFFF) as usize;
+                                let count = ((bcr >> 16) & 0xFFFF) as usize;
+                                let s = if size == 0 { 0x10000 } else { size };
+                                s * count.max(1)
+                            }
+                            _ => 0,
                         }
-                        // Sync mode 1: request (block size * block count)
-                        1 => {
-                            let size = (bcr & 0xFFFF) as usize;
-                            let count = ((bcr >> 16) & 0xFFFF) as usize;
-                            let words = if size == 0 { 0x10000 } else { size } * count.max(1);
-                            self.gpu.process_block(ram, madr, words);
+                    };
+                    match mode {
+                        0 | 1 => {
+                            let n = words(bcr, mode);
+                            if to_ram {
+                                self.gpu.read_back(&mut self.ram, madr, n);
+                            } else {
+                                let ram = &self.ram;
+                                self.gpu.process_block(ram, madr, n);
+                            }
                         }
                         // Sync mode 2: linked list (GPU ordering table)
-                        _ => self.gpu.process_dma(ram, madr),
+                        _ => {
+                            let ram = &self.ram;
+                            self.gpu.process_dma(ram, madr);
+                        }
                     }
                 }
                 self.mmio.insert(phys, val);
