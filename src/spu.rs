@@ -46,6 +46,8 @@ pub struct Spu {
     pub samples_total: u64,
     pub debug_events: bool,
     pub mix_raw_peak: i32,
+    /// SPU_SOLO=<voz>: mistura so' essa voz (diagnostico).
+    pub solo: Option<usize>,
     pub mix_nonzero: u64,
 
     // ---- estado das vozes ----
@@ -94,6 +96,7 @@ impl Spu {
             samples_total: 0,
             debug_events: false,
             mix_raw_peak: 0,
+            solo: std::env::var("SPU_SOLO").ok().and_then(|v| v.parse().ok()),
             mix_nonzero: 0,
             addr: [0; VOICES],
             loop_addr: [0; VOICES],
@@ -143,6 +146,41 @@ impl Spu {
             if mask & (1 << v) != 0 {
                 self.start_voice(v);
                 self.kon_by_voice[v] += 1;
+                if let Ok(target) = std::env::var("LOG_VAG") {
+                    if target.parse::<usize>().ok() == Some(v) {
+                        let mut a = (self.addr[v] as usize) & 0x7_FFF0;
+                        for k in 0..48 {
+                            let h = self.ram[a];
+                            let f = self.ram[a + 1];
+                            eprintln!(
+                                "[vag] v={} blk={} addr=0x{:05X} shift={} filt={} flags=0x{:02X}",
+                                v,
+                                k,
+                                a,
+                                h & 0x0F,
+                                (h >> 4) & 7,
+                                f
+                            );
+                            if f & 0x01 != 0 {
+                                break;
+                            }
+                            a = (a + 16) & 0x7_FFFF;
+                        }
+                    }
+                }
+                if std::env::var("LOG_KON").is_ok() {
+                    let b = Self::voice_start(v);
+                    eprintln!(
+                        "[kon] f={} v={} start=0x{:05X} pitch=0x{:04X} vol=0x{:04X}/0x{:04X} a1=0x{:04X}",
+                        (self.samples_total / 735) as u32,
+                        v,
+                        self.addr[v],
+                        self.regs[b + 2],
+                        self.regs[b],
+                        self.regs[b + 1],
+                        self.regs[b + 4]
+                    );
+                }
             }
         }
         self.key_on_count += 1;
@@ -343,6 +381,12 @@ impl Spu {
             for v in 0..VOICES {
                 if self.phase[v] == PHASE_OFF || !self.keyed[v] {
                     continue;
+                }
+                // SPU_SOLO=<voz>: toca so' essa voz (diagnostico de instrumento).
+                if let Some(s) = self.solo {
+                    if v != s {
+                        continue;
+                    }
                 }
                 self.adsr_tick(v);
                 if self.env[v] <= 0 {
