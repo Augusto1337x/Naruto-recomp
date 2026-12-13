@@ -76,6 +76,7 @@ pub const PSYQ_HOOKS: &[(u32, &str)] = &[
     (0x8003_F324, "DrawSync"),
     (0x8003_7138, "VSync"),
     (0x8003_7458, "VSyncCallback"),
+    (0x8003_73F8, "InterruptCallback"),
     (0x8002_DF30, "PoolAlloc"),
     (0x8002_DFE4, "PoolFree"),
     (0x8003_F810, "ClearOt"),
@@ -132,20 +133,19 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                     // do CD (gp+0xF4 = 0x80026E24). Era isso que faltava para o
                     // pre-estagio avancar sem nenhum atalho.
                     let cur_state = mem.read_u32(0x8006_D760);
-                    if hle.vblank_cb != 0
-                        && hle.cb_depth == 0
-                        && matches!(cur_state, 2 | 3 | 4 | 7 | 8 | 9)
-                    {
-                        hle.cb_queue.push_back((hle.vblank_cb, 0));
-                        // Callback de VBlank do motor de som (0x80047920):
-                        // marca o flag que faz 0x8002E458 processar o SEQ e
-                        // fazer key-on das vozes do SPU (BGM de titulo/menu).
-                        // DESLIGADO por padrao: validado em 2026-12-12 que, ao
-                        // entrar no menu, o jogo trava em 0x80047F40 (motor de
-                        // som) e o vsync congela. Use SEQ_VBLANK_CB=1 para
-                        // reativar durante a investigacao da BGM.
-                        if std::env::var("SEQ_VBLANK_CB").is_ok() {
-                            hle.cb_queue.push_back((0x8004_7920, 0));
+                    if hle.cb_depth == 0 {
+                        // IRQ 0 = VBlank: tick do sequenciador (libss). Precisa
+                        // rodar tambem no titulo (estado 0), onde a BGM comeca.
+                        // Fica fora do boot (39) e do logo (1), onde o motor
+                        // ainda nao terminou de inicializar.
+                        if hle.intr_cbs[0] != 0 && !matches!(cur_state, 1 | 39) {
+                            hle.vblank_queue.push_back((hle.intr_cbs[0], 0));
+                        }
+                        // Callback principal do jogo (VSyncCallback 0x8001205C).
+                        // Continua restrito aos estados de jogo: no titulo ele
+                        // altera o fluxo title->menu no nosso runtime.
+                        if hle.vblank_cb != 0 && matches!(cur_state, 2 | 3 | 4 | 7 | 8 | 9) {
+                            hle.vblank_queue.push_back((hle.vblank_cb, 0));
                         }
                     }
                     if hle.vsync == 1900 || hle.vsync == 2300 {
@@ -169,6 +169,19 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
             hle.vblank_cb = a0;
             eprintln!("[vbreg] VSyncCallback a0=0x{:08X}", a0);
             cpu.write_reg(2, 1);
+        }
+        "InterruptCallback" => {
+            // libintr: registra callback por fonte de interrupcao (0 = VBlank).
+            // O dispatcher da BIOS (0x80037BB0) chamaria isso no VBlank; aqui
+            // guardamos e disparamos a IRQ 0 na fila de VBlank do HLE.
+            let irq = a0 as usize;
+            if irq < hle.intr_cbs.len() {
+                hle.intr_cbs[irq] = a1;
+            }
+            if hle.verbose {
+                eprintln!("[intr] InterruptCallback irq={} func=0x{:08X}", irq, a1);
+            }
+            cpu.write_reg(2, 0);
         }
         "CdSearchFile" => {
             let fname = mem.read_cstring(a1, 256);
@@ -674,6 +687,12 @@ pub struct Hle {
     pub vsync: u32,
     /// Callback de VBlank registrado pelo jogo (VSyncCallback / InterruptCallback).
     pub vblank_cb: u32,
+    /// Callbacks por fonte de interrupcao registrados via InterruptCallback
+    /// (indice 0 = VBlank). Disparados pela fila `vblank_queue`.
+    pub intr_cbs: [u32; 16],
+    /// Callbacks de VBlank a executar no proximo passo da CPU, com contexto
+    /// salvo (nao usam o atraso de 5000 instrucoes da fila de CD).
+    pub vblank_queue: VecDeque<(u32, u32)>,
     pub calls: Vec<String>,
     pub verbose: bool,
     pub call_read_cb: bool,
@@ -750,7 +769,9 @@ impl Hle {
         heap_free: Vec::new(),
             ot_dump: 0,
             vsync: 0,
-        vblank_cb: 0,
+            vblank_cb: 0,
+            intr_cbs: [0; 16],
+            vblank_queue: VecDeque::new(),
             calls: Vec::new(),
             verbose: true,
             call_read_cb: std::env::var("NO_READ_CB").is_err(),

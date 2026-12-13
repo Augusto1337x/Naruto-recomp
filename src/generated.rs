@@ -30,6 +30,7 @@ pub fn hle_call(target: u32, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut H
         0x8003f324 => { handle_psyq("DrawSync", cpu, mem, hle); true }
         0x80037138 => { handle_psyq("VSync", cpu, mem, hle); true }
         0x80037458 => { handle_psyq("VSyncCallback", cpu, mem, hle); true }
+        0x800373f8 => { handle_psyq("InterruptCallback", cpu, mem, hle); true }
         0x8002df30 => { handle_psyq("PoolAlloc", cpu, mem, hle); true }
         0x8002dfe4 => { handle_psyq("PoolFree", cpu, mem, hle); true }
         0x8003f810 => { handle_psyq("ClearOt", cpu, mem, hle); true }

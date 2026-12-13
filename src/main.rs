@@ -140,6 +140,40 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     let log_fps = std::env::var("LOG_FPS").is_ok();
     let mut fps_vsync = 0u32;
     let mut fps_t = std::time::Instant::now();
+    // Diagnostico de som (Fase 1.2): LOG_SND=1 conta execucoes de 0x80047920,
+    // observa escritas em 0x8007CBA4 e mudancas na tabela 0x80066E5C.
+    let log_snd = std::env::var("LOG_SND").is_ok();
+    let mut snd_cb_hits: u64 = 0;
+    let mut snd_tick_hits: u64 = 0;   // 0x8002E458 (update de VBlank do jogo)
+    let mut snd_flag_rd: u64 = 0;     // 0x800465C8 (le/limpa 0x8006CBA4)
+    let mut snd_disp_hits: u64 = 0;   // 0x800461E8 (PadGetState)
+    let mut snd_vt_hits: u64 = 0;     // 0x80046DBC (PDTAPRES: pad, nao som)
+    let mut snd_upd_hits: u64 = 0;    // 0x8002E458 viu o flag setado
+    // APIs reais de som/SEQ (simbolos do PsyQ em analysis/ghidra_out).
+    let mut seq_ssinit: u64 = 0;      // _SsInit 0x800498F8
+    let mut seq_start: u64 = 0;       // SsStart 0x8004D6E8
+    let mut seq_open: u64 = 0;        // SsSeqOpen 0x8004AA18
+    let mut seq_play: u64 = 0;        // SsSeqPlay 0x8004CE78
+    let mut seq_tick: u64 = 0;        // SsSeqCalledTbyT 0x8004D938
+    let mut seq_tickmode: u64 = 0;    // SsSetTickMode 0x8004EAD8
+    let mut seq_vab: u64 = 0;         // SsVabOpenHeadSticky 0x80054598
+    let mut seq_stop: u64 = 0;        // SsSeqStop 0x8004E858
+    let mut intr_cb_calls: u64 = 0;   // InterruptCallback 0x800373F8
+    let mut seq_log_budget: u32 = 40;
+    let mut last_snd_vt_init = mem.read_u32(0x8006_CB48);
+    let mut last_sndflag = mem.read_u32(0x8006_CBA4);
+    let mut snd_tbl = [0u32; 64];
+    if log_snd {
+        for (k, w) in snd_tbl.iter_mut().enumerate() {
+            *w = mem.read_u32(0x8006_6E5C + (k as u32) * 4);
+        }
+    }
+    // Diagnostico do sub 51 (Fase 1.3): LOG_P51=1.
+    let log_p51 = std::env::var("LOG_P51").is_ok();
+    let mut p51_last_vs = 0u32;
+    let mut p51_ret_pending = 0u32;
+    // Armado so para ra != 0 (callbacks usam 0xDEAD0000).
+    let mut p51_ret_armed = false;
     if has_window {
         for v in 0..65536usize {
             let r5 = (v as u32) & 31;
@@ -849,6 +883,107 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 "[trace] ReadById-wrap a0=0x{:08X} a1=0x{:08X} a2=0x{:08X} a3=0x{:08X} ra=0x{:08X} instr={}",
                 cpu.regs[4], cpu.regs[5], cpu.regs[6], cpu.regs[7], cpu.regs[31], i
             ),
+            // Fase 1.2: o jogo executa o tick de VBlank do som por conta propria?
+            0x8004_7920 => {
+                snd_cb_hits += 1;
+                if log_snd && (snd_cb_hits <= 10 || snd_cb_hits % 100 == 0) {
+                    println!(
+                        "[sndcb] hit #{} vsync={} instr={} ra=0x{:08X}",
+                        snd_cb_hits, hle.vsync, i, cpu.regs[31]
+                    );
+                }
+            }
+            0x8002_E458 => snd_tick_hits += 1,
+            0x8004_65C8 => {
+                snd_flag_rd += 1;
+                if mem.read_u32(0x8006_CBA4) != 0 {
+                    snd_upd_hits += 1;
+                }
+            }
+            0x8004_61E8 => snd_disp_hits += 1,
+            0x8004_6DBC => snd_vt_hits += 1,
+            // APIs reais de som (libspu/libss). As primeiras chamadas sao logadas
+            // com argumentos para saber se o jogo chega a pedir a BGM.
+            0x8004_98F8 => {
+                seq_ssinit += 1;
+                if seq_log_budget > 0 {
+                    seq_log_budget -= 1;
+                    println!("[_SsInit] a0=0x{:08X} a1=0x{:08X} a2=0x{:08X} a3=0x{:08X} vsync={}",
+                        cpu.regs[4], cpu.regs[5], cpu.regs[6], cpu.regs[7], hle.vsync);
+                }
+            }
+            0x8004_D6E8 => {
+                seq_start += 1;
+                if seq_log_budget > 0 {
+                    seq_log_budget -= 1;
+                    println!("[SsStart] a0=0x{:08X} vsync={}", cpu.regs[4], hle.vsync);
+                }
+            }
+            0x8004_AA18 => {
+                seq_open += 1;
+                if seq_log_budget > 0 {
+                    seq_log_budget -= 1;
+                    println!("[SsSeqOpen] a0=0x{:08X} a1=0x{:08X} vsync={}",
+                        cpu.regs[4], cpu.regs[5], hle.vsync);
+                }
+            }
+            0x8004_CE78 => {
+                seq_play += 1;
+                if seq_log_budget > 0 {
+                    seq_log_budget -= 1;
+                    println!("[SsSeqPlay] a0={} a1={} a2={} vsync={}",
+                        cpu.regs[4], cpu.regs[5], cpu.regs[6], hle.vsync);
+                }
+            }
+            0x8004_D938 => seq_tick += 1,
+            0x8004_EAD8 => {
+                seq_tickmode += 1;
+                if seq_log_budget > 0 {
+                    seq_log_budget -= 1;
+                    println!("[SsSetTickMode] a0={} vsync={}", cpu.regs[4], hle.vsync);
+                }
+            }
+            0x8005_4598 => {
+                seq_vab += 1;
+                if seq_log_budget > 0 {
+                    seq_log_budget -= 1;
+                    println!("[SsVabOpenHeadSticky] a0=0x{:08X} a1=0x{:08X} a2=0x{:08X} vsync={}",
+                        cpu.regs[4], cpu.regs[5], cpu.regs[6], hle.vsync);
+                }
+            }
+            0x8004_E858 => seq_stop += 1,
+            0x8003_73F8 => {
+                intr_cb_calls += 1;
+                if seq_log_budget > 0 {
+                    seq_log_budget -= 1;
+                    println!(
+                        "[InterruptCallback] irq={} func=0x{:08X} vsync={}",
+                        cpu.regs[4], cpu.regs[5], hle.vsync
+                    );
+                }
+            }
+            // Fase 1.3: registra chamada/retorno de 0x8002C12C (testa *a0 != 0).
+            0x8002_C12C if log_p51 => {
+                let obj = mem.read_u32(0x800B_1E5C);
+                let sub = if obj != 0 {
+                    mem.read_u16(obj.wrapping_add(0x1064))
+                } else {
+                    0xFFFF
+                };
+                if sub == 51 {
+                    p51_ret_pending = cpu.regs[31];
+                    p51_ret_armed = p51_ret_pending != 0;
+                    println!(
+                        "[p51] call 2C12C a0=0x{:08X} a1=0x{:08X} ra=0x{:08X} vsync={} obj=0x{:08X} +1078=0x{:08X}",
+                        cpu.regs[4],
+                        cpu.regs[5],
+                        cpu.regs[31],
+                        hle.vsync,
+                        obj,
+                        if obj != 0 { mem.read_u32(obj.wrapping_add(0x1078)) } else { 0 }
+                    );
+                }
+            }
             _ => {}
         }
         let in_exe = (EXE_LOAD_BASE..EXE_TEXT_END).contains(&cpu.pc);
@@ -1164,6 +1299,43 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
             stopped = true;
             break;
         }
+        // Diagnostico pos-instrucao (Fase 1.2/1.3).
+        if log_snd {
+            let v = mem.read_u32(0x8006_CBA4);
+            if v != last_sndflag {
+                println!(
+                    "[sndflag] 0x8007CBA4: 0x{:08X} -> 0x{:08X} @pc=0x{:08X} vsync={} instr={}",
+                    last_sndflag, v, cpu.last_pc, hle.vsync, i
+                );
+                last_sndflag = v;
+            }
+            let vt = mem.read_u32(0x8006_CB48);
+            if vt != last_snd_vt_init {
+                println!(
+                    "[sndvt] 0x8006CB48: 0x{:08X} -> 0x{:08X} @pc=0x{:08X} vsync={} instr={}",
+                    last_snd_vt_init, vt, cpu.last_pc, hle.vsync, i
+                );
+                last_snd_vt_init = vt;
+            }
+            for (k, w) in snd_tbl.iter_mut().enumerate() {
+                let a = 0x8006_6E5C + (k as u32) * 4;
+                let nv = mem.read_u32(a);
+                if nv != *w {
+                    println!(
+                        "[sndtbl] 0x{:08X}: 0x{:08X} -> 0x{:08X} @pc=0x{:08X} vsync={} instr={}",
+                        a, *w, nv, cpu.last_pc, hle.vsync, i
+                    );
+                    *w = nv;
+                }
+            }
+        }
+        if log_p51 && p51_ret_armed && cpu.pc == p51_ret_pending {
+            println!(
+                "[p51] ret 2C12C v0={} (0x{:08X}) vsync={} instr={}",
+                cpu.regs[2] as i32, cpu.regs[2], hle.vsync, i
+            );
+            p51_ret_armed = false;
+        }
         // Linha de base: hash da VRAM nos frames-alvo (deterministico).
         while golden_next < golden_frames.len() && hle.vsync >= golden_frames[golden_next] {
             let f = golden_frames[golden_next];
@@ -1210,13 +1382,18 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 hle.pad_tick(sh.pad.load(Ordering::Relaxed));
                 sh.vsync.store(hle.vsync, Ordering::Relaxed);
                 // Limita cada frame do jogo a ~60 Hz. Sem isso o jogo chama
-                // VSync(0) em loop e roda em 2x+.
-                next_tick += std::time::Duration::from_nanos(16_666_667);
-                let now_t = std::time::Instant::now();
-                if next_tick > now_t {
-                    std::thread::sleep(next_tick - now_t);
-                } else if now_t.duration_since(next_tick) > std::time::Duration::from_millis(200) {
-                    next_tick = now_t;
+                // VSync(0) em loop e roda em 2x+. NO_PACE=1 desliga o limite
+                // (diagnostico: rodar o mais rapido possivel).
+                if std::env::var("NO_PACE").is_err() {
+                    next_tick += std::time::Duration::from_nanos(16_666_667);
+                    let now_t = std::time::Instant::now();
+                    if next_tick > now_t {
+                        std::thread::sleep(next_tick - now_t);
+                    } else if now_t.duration_since(next_tick)
+                        > std::time::Duration::from_millis(200)
+                    {
+                        next_tick = now_t;
+                    }
                 }
             }
             // Audio por relogio real (~60 Hz), independente de quantas vezes o
@@ -1287,6 +1464,54 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 }
                 if let Ok(mut g) = sh.fb.lock() {
                     g.copy_from_slice(&fb_buf);
+                }
+                if log_p51 {
+                    let obj = mem.read_u32(0x800B_1E5C);
+                    if obj != 0
+                        && mem.read_u16(obj.wrapping_add(0x1064)) == 51
+                        && hle.vsync.wrapping_sub(p51_last_vs) >= 60
+                    {
+                        p51_last_vs = hle.vsync;
+                        let f1078 = mem.read_u32(obj.wrapping_add(0x1078));
+                        println!(
+                            "[p51] stall vsync={} xa_lba={} xa_on={} xa_dec={} obj=0x{:08X} +1078=0x{:08X} busy(2c12c)={} instr={}",
+                            hle.vsync,
+                            mem.cdxa.current_lba,
+                            mem.cdxa.reading,
+                            mem.cdxa.xa_decode,
+                            obj,
+                            f1078,
+                            if f1078 != 0 { 1 } else { 0 },
+                            i
+                        );
+                    }
+                }
+                if log_snd {
+                    let snd_vt = mem.read_u32(0x8006_CB48);
+                    let has_cb = mem.read_u32(0x8006_CB98) == 0x8004_7920;
+                    println!(
+                        "[sndsum] vsync={} padvt=0x{:08X} padflag=0x{:08X} cb47920={} tick={} flagrd={} upd={} disp={} vt={} | seq: ssinit={} start={} open={} play={} tick={} tickmode={} vab={} stop={} icb={} key_on={} tbl_has={}",
+                        hle.vsync,
+                        snd_vt,
+                        mem.read_u32(0x8006_CBA4),
+                        snd_cb_hits,
+                        snd_tick_hits,
+                        snd_flag_rd,
+                        snd_upd_hits,
+                        snd_disp_hits,
+                        snd_vt_hits,
+                        seq_ssinit,
+                        seq_start,
+                        seq_open,
+                        seq_play,
+                        seq_tick,
+                        seq_tickmode,
+                        seq_vab,
+                        seq_stop,
+                        intr_cb_calls,
+                        mem.spu.key_on_count,
+                        has_cb
+                    );
                 }
                 if log_fps {
                     let dv = hle.vsync.wrapping_sub(fps_vsync);

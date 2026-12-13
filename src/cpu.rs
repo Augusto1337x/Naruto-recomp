@@ -72,6 +72,19 @@ impl CpuContext {
             self.instructions += 1;
             return Ok(());
         }
+        // Callbacks de VBlank (IRQ 0 + VSyncCallback): executam no proximo
+        // passo, com contexto salvo, sem o atraso artificial da fila de CD.
+        if hle.cb_depth == 0 {
+            if let Some((cb, arg)) = hle.vblank_queue.pop_front() {
+                hle.cb_frames.push((self.regs, self.pc));
+                hle.cb_depth += 1;
+                self.regs[4] = arg;
+                self.regs[31] = CB_TRAMPOLINE;
+                self.pc = cb;
+                self.instructions += 1;
+                return Ok(());
+            }
+        }
         // Pump de callbacks do CD: como a IRQ, dispara o callback pendente
         // depois de um pequeno atraso, mesmo que o jogo esteja num loop de espera
         // (ex.: loader do menu que nao chama VSync/CdReadSync).
