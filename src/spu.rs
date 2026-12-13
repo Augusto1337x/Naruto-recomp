@@ -191,7 +191,11 @@ impl Spu {
 
     /// Decodifica o bloco de 16 bytes atual para `buf[v]` e aplica loop/end.
     fn load_block(&mut self, v: usize) {
-        let addr = (self.addr[v] as usize) & 0x7_FFE0;
+        // Blocos ADPCM tem 16 bytes: o endereco do bloco alinha em 16, nao em
+        // 32. Com a mascara antiga (& 0x7FFE0) o endereco voltava para o mesmo
+        // bloco a cada avanco de 16 bytes -- a voz repetia um unico bloco de 28
+        // amostras para sempre, o que soa como um bipe em ~1575 Hz (44100/28).
+        let addr = (self.addr[v] as usize) & 0x7_FFF0;
         let header = self.ram[addr];
         let flags = self.ram[addr + 1];
         let shift = (header & 0x0F) as u32;

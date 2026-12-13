@@ -1266,8 +1266,9 @@ impl Gpu {
         }
     }
 
-    /// Amostra um texel. `None` = transparente (indice 0 em 4/8bpp, ou bit 15
-    /// apagado em 16bpp) -- o hardware nao desenha esse pixel.
+    /// Amostra um texel. `None` = transparente. A regra do hardware que o jogo
+    /// usa aqui e' "cor resultante == 0" (fontes/logos 16bpp usam cores sem o
+    /// bit 15, entao testar o bit 15 apagava o texto).
     fn sample_texture(&self, u: i32, v: i32, palette: u32) -> Option<u16> {
         // base_x/base_y sao enderecos em WORDS de 16 bits na VRAM; u/v sao texels.
         let base_x = ((self.draw_mode & 0xF) * 64) as i32;
@@ -1279,37 +1280,31 @@ impl Gpu {
         let u = (u as u32) & 0xFF;
         let v = (v as u32) & 0xFF;
         let vy = (base_y as u32).wrapping_add(v);
-        match tex_mode {
+        let t = match tex_mode {
             0 => {
-                // 4-bit + CLUT: 4 texels por word. Indice 0 e' sempre transparente.
+                // 4-bit + CLUT: 4 texels por word
                 let wx = (base_x as u32).wrapping_add(u >> 2);
                 let word = self.vram[Self::idx(wx, vy)];
                 let index = (word >> (4 * (u & 3))) & 0xF;
-                if index == 0 {
-                    return None;
-                }
-                Some(self.sample_clut(index as u32, palette))
+                self.sample_clut(index as u32, palette)
             }
             1 => {
-                // 8-bit + CLUT: 2 texels por word. Indice 0 e' sempre transparente.
+                // 8-bit + CLUT: 2 texels por word
                 let wx = (base_x as u32).wrapping_add(u >> 1);
                 let word = self.vram[Self::idx(wx, vy)];
                 let index = (word >> (8 * (u & 1))) & 0xFF;
-                if index == 0 {
-                    return None;
-                }
-                Some(self.sample_clut(index as u32, palette))
+                self.sample_clut(index as u32, palette)
             }
             _ => {
-                // 16-bit direto: 1 texel por word; bit 15 = 0 significa transparente.
+                // 16-bit direto: 1 texel por word
                 let wx = (base_x as u32).wrapping_add(u);
-                let t = self.vram[Self::idx(wx, vy)];
-                if t & 0x8000 == 0 {
-                    None
-                } else {
-                    Some(t)
-                }
+                self.vram[Self::idx(wx, vy)]
             }
+        };
+        if t == 0 {
+            None
+        } else {
+            Some(t)
         }
     }
 
