@@ -143,7 +143,8 @@ impl Gpu {
             cur_addr: 0,
             cur_node: 0,
             area_bad: false,
-            trace_area: std::env::var("LOG_DRAWAREA").is_ok(),
+            trace_area: std::env::var("LOG_DRAWAREA").is_ok()
+                || std::env::var("SANITIZE_GP0").is_ok(),
             area_pre_e3: (0, 0, 1023, 511),
             sanitize_area: std::env::var("SANITIZE_GP0").is_ok(),
             dma_calls: 0,
@@ -720,6 +721,10 @@ impl Gpu {
                     // SANITIZE_GP0: comando de area vindo de lixo (pacote
                     // corrompido). Mantem a area anterior valida em vez de
                     // deixar a GPU sem desenhar nada.
+                    println!(
+                        "[area-bad] E3/E4 invertidos ignorados: area={:?} -> mantida {:?}",
+                        (x0, y0, x1, y1), self.area_pre_e3
+                    );
                     self.draw_area = self.area_pre_e3;
                 }
             }
