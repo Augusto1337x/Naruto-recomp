@@ -78,6 +78,12 @@ pub struct Gpu {
     pub poly_watch: bool,
     pub poly_watch_n: u32,
     pub tex_window: (u32, u32, u32, u32),
+    /// SPR_AT=x,y: loga toda primitiva que cobre esse pixel de tela (diagnostico).
+    pub spr_at: Option<(i32, i32)>,
+    pub spr_prints: u32,
+    pub cur_vsync: u32,
+    pub spr_lo: u32,
+    pub spr_hi: u32,
     pub combos: HashMap<u32, u64>,
     pub depth_hist: [u64; 4],
     pub clut_hist: HashMap<u16, u64>,
@@ -185,6 +191,22 @@ impl Gpu {
             poly_watch: false,
             poly_watch_n: 0,
             tex_window: (0, 0, 0, 0),
+            spr_at: std::env::var("SPR_AT").ok().and_then(|s| {
+                let mut it = s.split(',');
+                let x = it.next()?.trim().parse().ok()?;
+                let y = it.next()?.trim().parse().ok()?;
+                Some((x, y))
+            }),
+            spr_prints: 0,
+            cur_vsync: 0,
+            spr_lo: std::env::var("SPR_FROM")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            spr_hi: std::env::var("SPR_TO")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(u32::MAX),
             combos: HashMap::new(),
             depth_hist: [0; 4],
             clut_hist: HashMap::new(),
@@ -461,6 +483,28 @@ impl Gpu {
                 self.fill_count += 1;
                 // fill rect: word0=color, word1=xy, word2=wh
                 if self.gp0.len() >= 3 {
+                    if let Some((wx, wy)) = self.spr_at {
+                        let x0 = self.gp0[1] & 0x3FF;
+                        let y0 = (self.gp0[1] >> 16) & 0x1FF;
+                        let w0 = self.gp0[2] & 0x3FF;
+                        let h0 = (self.gp0[2] >> 16) & 0x1FF;
+                        if self.spr_prints < 200
+                            && w0 <= 400
+                            && h0 <= 300
+                            && self.cur_vsync >= self.spr_lo
+                            && self.cur_vsync <= self.spr_hi
+                            && wx as u32 >= x0
+                            && (wx as u32) < x0 + w0
+                            && wy as u32 >= y0
+                            && (wy as u32) < y0 + h0
+                        {
+                            self.spr_prints += 1;
+                            println!(
+                                "[spr-at] FILL@({},{}) {}x{} cor=0x{:06X}",
+                                x0, y0, w0, h0, self.gp0[0] & 0x00FF_FFFF
+                            );
+                        }
+                    }
                     let color = rgb24_to_555(self.gp0[0]);
                     let x = self.gp0[1] & 0x3F0;
                     let y = (self.gp0[1] >> 16) & 0x1FF;
@@ -918,6 +962,23 @@ impl Gpu {
         if let Some(tp) = tpage {
             self.draw_mode = (self.draw_mode & !0x1FF) | (tp & 0x1FF);
         }
+        if let Some((wx, wy)) = self.spr_at {
+            if self.spr_prints < 200 {
+                let x0 = (0..n).map(|k| pos[k].0).min().unwrap_or(0);
+                let x1 = (0..n).map(|k| pos[k].0).max().unwrap_or(0);
+                let y0 = (0..n).map(|k| pos[k].1).min().unwrap_or(0);
+                let y1 = (0..n).map(|k| pos[k].1).max().unwrap_or(0);
+                if wx >= x0 && wx <= x1 && wy >= y0 && wy <= y1 {
+                    self.spr_prints += 1;
+                    println!(
+                        "[spr-at] POLY@({},{})..({},{}) cmd=0x{:02X} tex={} raw={} semi={} dmode=0x{:03X} clut=0x{:04X} uv={:?} cor=0x{:06X}",
+                        x0, y0, x1, y1, cmd, textured,
+                        cmd & 0x01 != 0, cmd & 0x02 != 0,
+                        self.draw_mode & 0x3FF, clut, uv, first
+                    );
+                }
+            }
+        }
         if textured {
             if self.tpage_filter != 0xFFFF
                 && (self.draw_mode & 0x3FF) != (self.tpage_filter & 0x3FF)
@@ -1005,10 +1066,10 @@ impl Gpu {
                 let out = if o.textured {
                     let u = ((w0 * a.u + w1 * b.u + w2 * c.u) / area) as i32;
                     let v = ((w0 * a.v + w1 * b.v + w2 * c.v) / area) as i32;
-                    let t = self.sample_texture(u, v, o.clut);
-                    if t == 0 {
-                        continue; // texel transparente
-                    }
+                    let t = match self.sample_texture(u, v, o.clut) {
+                        Some(t) => t,
+                        None => continue, // texel transparente
+                    };
                     let t = if o.raw { t } else { modulate(t, rgb) };
                     if o.semi && t & 0x8000 != 0 {
                         blend(self.vram[i], t, o.abr)
@@ -1144,6 +1205,26 @@ impl Gpu {
         let u0 = (uv & 0xFF) as i32;
         let v0 = ((uv >> 8) & 0xFF) as i32;
         let flat = rgb24_to_555(rgb);
+        if let Some((wx, wy)) = self.spr_at {
+            if self.spr_prints < 200
+                && w <= 400
+                && h <= 300
+                && self.cur_vsync >= self.spr_lo
+                && self.cur_vsync <= self.spr_hi
+                && wx >= x
+                && wx < x + w
+                && wy >= y
+                && wy < y + h
+            {
+                self.spr_prints += 1;
+                let t = self.sample_texture(u0 + (wx - x), v0 + (wy - y), uv >> 16);
+                println!(
+                    "[spr-at] RECT@({},{}) {}x{} cmd=0x{:02X} tex={} raw={} semi={} abr={} dmode=0x{:03X} clut=0x{:04X} uv=({},{}) cor=0x{:06X} texel={:?}",
+                    x, y, w, h, cmd, textured, raw, semi, abr,
+                    self.draw_mode & 0x3FF, (uv >> 16) & 0xFFFF, u0, v0, rgb, t
+                );
+            }
+        }
 
         // A area de desenho (E3/E4) recorta todas as primitivas; sem isto, sprites
         // grandes "vazam" para fora do retangulo pretendido (listras/garbage).
@@ -1164,11 +1245,10 @@ impl Gpu {
                 }
                 let i = Self::idx(dst_x as u32, dst_y as u32);
                 let out = if textured {
-                    let t = self.sample_texture(u0 + dx, v0 + dy, uv >> 16);
-                    // Texel 0x0000 (depois da CLUT) e transparente: nao desenha.
-                    if t == 0 {
-                        continue;
-                    }
+                    let t = match self.sample_texture(u0 + dx, v0 + dy, uv >> 16) {
+                        Some(t) => t,
+                        None => continue, // texel transparente (indice 0 / bit 15)
+                    };
                     let t = if raw { t } else { modulate(t, rgb) };
                     // So texels com o bit 15 ligado sao semitransparentes.
                     if semi && t & 0x8000 != 0 {
@@ -1186,7 +1266,9 @@ impl Gpu {
         }
     }
 
-    fn sample_texture(&self, u: i32, v: i32, palette: u32) -> u16 {
+    /// Amostra um texel. `None` = transparente (indice 0 em 4/8bpp, ou bit 15
+    /// apagado em 16bpp) -- o hardware nao desenha esse pixel.
+    fn sample_texture(&self, u: i32, v: i32, palette: u32) -> Option<u16> {
         // base_x/base_y sao enderecos em WORDS de 16 bits na VRAM; u/v sao texels.
         let base_x = ((self.draw_mode & 0xF) * 64) as i32;
         let base_y = (((self.draw_mode >> 4) & 1) * 256) as i32;
@@ -1199,23 +1281,34 @@ impl Gpu {
         let vy = (base_y as u32).wrapping_add(v);
         match tex_mode {
             0 => {
-                // 4-bit + CLUT: 4 texels por word
+                // 4-bit + CLUT: 4 texels por word. Indice 0 e' sempre transparente.
                 let wx = (base_x as u32).wrapping_add(u >> 2);
                 let word = self.vram[Self::idx(wx, vy)];
                 let index = (word >> (4 * (u & 3))) & 0xF;
-                self.sample_clut(index as u32, palette)
+                if index == 0 {
+                    return None;
+                }
+                Some(self.sample_clut(index as u32, palette))
             }
             1 => {
-                // 8-bit + CLUT: 2 texels por word
+                // 8-bit + CLUT: 2 texels por word. Indice 0 e' sempre transparente.
                 let wx = (base_x as u32).wrapping_add(u >> 1);
                 let word = self.vram[Self::idx(wx, vy)];
                 let index = (word >> (8 * (u & 1))) & 0xFF;
-                self.sample_clut(index as u32, palette)
+                if index == 0 {
+                    return None;
+                }
+                Some(self.sample_clut(index as u32, palette))
             }
             _ => {
-                // 16-bit direto: 1 texel por word
+                // 16-bit direto: 1 texel por word; bit 15 = 0 significa transparente.
                 let wx = (base_x as u32).wrapping_add(u);
-                self.vram[Self::idx(wx, vy)]
+                let t = self.vram[Self::idx(wx, vy)];
+                if t & 0x8000 == 0 {
+                    None
+                } else {
+                    Some(t)
+                }
             }
         }
     }

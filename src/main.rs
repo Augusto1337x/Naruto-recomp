@@ -1506,6 +1506,7 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
         if let Some(sh) = &shared {
             if hle.vsync != last_vsync {
                 last_vsync = hle.vsync;
+                mem.gpu.cur_vsync = hle.vsync;
                 hle.pad_tick(sh.pad.load(Ordering::Relaxed));
                 sh.vsync.store(hle.vsync, Ordering::Relaxed);
                 // FORCE_STATE=N: forca o alvo de estado (diagnostico do BOARD,
