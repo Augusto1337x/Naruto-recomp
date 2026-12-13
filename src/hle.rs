@@ -127,6 +127,10 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                 1 => cpu.write_reg(2, hle.vsync.saturating_mul(2)),
                 _ => {
                     hle.vsync = hle.vsync.wrapping_add(1);
+                    // GP1(05)/GP1(08) passam a valer na borda do VSync: o frame
+                    // apresentado usa o display start latcheado, nao o "ao vivo"
+                    // (o jogo troca o buffer logo apos desenhar o proximo frame).
+                    mem.gpu.display_latched = mem.gpu.display;
                     // Fiel ao libetc: todo vblank executa o callback registrado
                     // via VSyncCallback (no jogo, 0x8001205C). Esse callback roda
                     // a atualizacao por frame, os timers e o callback de stream

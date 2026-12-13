@@ -80,6 +80,7 @@ fn load_psx_exe(path: &str, mem: &mut Memory) -> Result<CpuContext, String> {
 fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     env_logger::init();
     let mut mem = Memory::new();
+    mem.spu.debug_events = std::env::var("LOG_SPU").is_ok();
     // Filtro opcional de tpage para teste: GPU_TPAGE=20D desenha so essa pagina.
     mem.gpu.tpage_filter = std::env::var("GPU_TPAGE")
         .ok()
@@ -140,6 +141,13 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     let log_fps = std::env::var("LOG_FPS").is_ok();
     let mut fps_vsync = 0u32;
     let mut fps_t = std::time::Instant::now();
+    // Diagnostico de audio do SPU (BGM/SE): LOG_SPU=1.
+    let log_spu = std::env::var("LOG_SPU").is_ok();
+    let mut spu_peak_max = 0i32;
+    let mut spu_active_max = 0usize;
+    let log_disp = std::env::var("LOG_DISP").is_ok();
+    let dump_state3 = std::env::var("DUMP_STATE3").is_ok();
+    let mut last_disp_vs = 0u32;
     // Diagnostico de som (Fase 1.2): LOG_SND=1 conta execucoes de 0x80047920,
     // observa escritas em 0x8007CBA4 e mudancas na tabela 0x80066E5C.
     let log_snd = std::env::var("LOG_SND").is_ok();
@@ -1436,6 +1444,60 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 mem.cdxa.tick(&hle.disc_path);
                 mem.spu.mix(frames);
                 let mut samples = mem.spu.take_output();
+                if log_spu {
+                    let spu_peak = samples
+                        .iter()
+                        .map(|s| (*s as i32).abs())
+                        .max()
+                        .unwrap_or(0);
+                    let (nactive, maxenv, first) = mem.spu.active_stats();
+                    spu_peak_max = spu_peak_max.max(spu_peak);
+                    spu_active_max = spu_active_max.max(nactive);
+                    if hle.vsync % 60 == 0 {
+                        let vr = mem.spu.voice_regs(first);
+                        let env = mem.spu.voice_env(first);
+                        let bpeak = mem.spu.voice_block_peak(first);
+                        let start = (vr[3] as u32) * 8;
+                        let off = (start as usize) & 0x7_FFF0;
+                        let hex: Vec<String> = mem.spu.ram[off..off + 64]
+                            .iter()
+                            .map(|b| format!("{:02X}", b))
+                            .collect();
+                        let hdr = &mem.ram[0x744A8..0x744A8 + 16];
+                        let hdr_hex: Vec<String> =
+                            hdr.iter().map(|b| format!("{:02X}", b)).collect();
+                        let seq = &mem.ram[0x82CC4..0x82CC4 + 16];
+                        let seq_hex: Vec<String> =
+                            seq.iter().map(|b| format!("{:02X}", b)).collect();
+                        let t1: Vec<u32> = (0..8)
+                            .map(|k| mem.read_u32(0x800A_CFB8 + k * 4))
+                            .collect();
+                        let t2: Vec<u32> = (0..8)
+                            .map(|k| mem.read_u32(0x800A_D000 + k * 4))
+                            .collect();
+                        let st: Vec<u8> = (0..8)
+                            .map(|k| mem.read_u8(0x800A_CFA0 + k))
+                            .collect();
+                        let vst = mem.spu.voice_state(first);
+                        eprintln!(
+                            "[spuout] vsync={} peakmax={} activemax={} envmax={} rawpeak={} nz2={} v{} regs={:04X?} env={} bpeak={} vstate={:?} start=0x{:05X} ram={} hdr={} seq={} main={}/{} dma=0x{:X}..0x{:X} src=0x{:X}..0x{:X} nz={} wr=0x{:X}..0x{:X} xfers={} kon={} konnz={} masknz=0x{:06X} t1={:08X?} t2={:08X?} st={:?}",
+                            hle.vsync, spu_peak_max, spu_active_max, maxenv, mem.spu.mix_raw_peak,
+                            mem.spu.mix_nonzero, first, vr, env, bpeak, vst, start,
+                            hex.join(""), hdr_hex.join(""), seq_hex.join(""),
+                            mem.spu.regs[0xC0], mem.spu.regs[0xC1],
+                            mem.spu.dma_dst_min, mem.spu.dma_dst_max,
+                            mem.spu.dma_src_min, mem.spu.dma_src_max, mem.spu.dma_nonzero,
+                            mem.spu.wr_min, mem.spu.wr_max, mem.spu.xfer_writes,
+                            mem.spu.key_on_count, mem.spu.key_on_nonzero,
+                            mem.spu.last_nonzero_mask,
+                            t1, t2, st
+                        );
+                        spu_peak_max = 0;
+                        spu_active_max = 0;
+                        mem.spu.mix_raw_peak = 0;
+                        mem.spu.mix_nonzero = 0;
+                    }
+                }
                 mem.cdxa.mix_into(&mut samples);
                 if !samples.is_empty() {
                     let peak = samples.iter().map(|s| (*s as i32).abs()).max().unwrap_or(0);
@@ -1472,7 +1534,29 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 }
                 // Usa a area de display real do jogo, esticando 240 linhas para 4:3
                 // (320x240, 640x240 e 640x480 caem todos em 640x480 na janela).
-                let (dx, dy, dw, dh) = mem.gpu.display;
+                let (dx, dy, dw, dh) = mem.gpu.display_latched;
+                if log_disp && hle.vsync != last_disp_vs && mem.read_u32(0x8006_D760) == 3 {
+                    last_disp_vs = hle.vsync;
+                    let (a0, a1, a2, a3) = mem.gpu.draw_area;
+                    let (ox, oy) = mem.gpu.draw_offset;
+                    let (sx, sy, sw, sh) = mem.gpu.display;
+                    println!(
+                        "[disp] vsync={} gp1_05=({},{}) gp1_08=0x{:08X} mode={}x{} E3=({},{}) E4=({},{}) E5=({},{}) latched=({},{},{}x{}) live=({},{},{}x{})",
+                        hle.vsync,
+                        mem.gpu.gp1_05.0, mem.gpu.gp1_05.1,
+                        mem.gpu.gp1_08,
+                        sw, sh,
+                        a0, a1, a2, a3,
+                        ox, oy,
+                        dx, dy, dw, dh,
+                        sx, sy, sw, sh
+                    );
+                    if dump_state3 && hle.vsync % 120 == 0 {
+                        let p = format!("analysis/runtime_dumps/board_{}.bmp", hle.vsync);
+                        let _ = mem.gpu.save_bmp(&p);
+                        println!("[dump] board vsync={} -> {}", hle.vsync, p);
+                    }
+                }
                 let dw = dw.max(1);
                 let dh = dh.max(1);
                 for y in 0..480usize {

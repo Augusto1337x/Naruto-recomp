@@ -11,8 +11,12 @@ pub struct Gpu {
     gp0_len: usize,
     draw_mode: u32,
     pub draw_area: (u32, u32, u32, u32),
-    draw_offset: (i32, i32),
+    pub draw_offset: (i32, i32),
     pub display: (u32, u32, u32, u32),
+    /// Display start/modo latcheados na borda do VSync (GP1 05/08).
+    pub display_latched: (u32, u32, u32, u32),
+    pub gp1_05: (u32, u32),
+    pub gp1_08: u32,
     pub dma_madr: u32,
     pub dma_bcr: u32,
     pub commands: u64,
@@ -100,6 +104,9 @@ impl Gpu {
             draw_area: (0, 0, 1023, 511),
             draw_offset: (0, 0),
             display: (0, 0, 640, 480),
+            display_latched: (0, 0, 640, 480),
+            gp1_05: (0, 0),
+            gp1_08: 0,
             dma_madr: 0,
             dma_bcr: 0,
             commands: 0,
@@ -157,10 +164,12 @@ impl Gpu {
             0x05 => {
                 let x = (word & 0x3FF) as u32;
                 let y = ((word >> 10) & 0x1FF) as u32;
+                self.gp1_05 = (x, y);
                 self.display.0 = x;
                 self.display.1 = y;
             }
             0x08 => {
+                self.gp1_08 = word;
                 // GP1(08h): bits 0-1 = largura (256/320/512/640), bit 6 = 368,
                 // bit 2 = altura (0 = 240, 1 = 480).
                 let w = if word & 0x40 != 0 {
@@ -1037,7 +1046,7 @@ impl Gpu {
     }
 
     pub fn save_bmp(&self, path: &str) -> io::Result<()> {
-        let (dx, dy, dw, dh) = self.display;
+        let (dx, dy, dw, dh) = self.display_latched;
         self.write_bmp(path, dx, dy, dw.clamp(1, 1024), dh.clamp(1, 512))
     }
 

@@ -27,9 +27,24 @@ pub struct Spu {
     pub log: u32,
     pub dma_words: u64,
     pub key_on_count: u64,
+    pub key_on_nonzero: u64,
+    pub last_nonzero_mask: u32,
     pub key_off_count: u64,
     pub last_key_mask: u32,
     pub last_pitch: u16,
+    pub dma_dst_min: u32,
+    pub dma_dst_max: u32,
+    pub wr_min: u32,
+    pub wr_max: u32,
+    pub xfer_writes: u64,
+    pub dma_src_min: u32,
+    pub dma_src_max: u32,
+    pub dma_nonzero: u64,
+    pub dma_probe_done: bool,
+    pub samples_total: u64,
+    pub debug_events: bool,
+    pub mix_raw_peak: i32,
+    pub mix_nonzero: u64,
 
     // ---- estado das vozes ----
     addr: [u32; VOICES],
@@ -55,9 +70,24 @@ impl Spu {
             log: 0,
             dma_words: 0,
             key_on_count: 0,
+            key_on_nonzero: 0,
+            last_nonzero_mask: 0,
             key_off_count: 0,
             last_key_mask: 0,
             last_pitch: 0,
+            dma_dst_min: 0xFFFF_FFFF,
+            dma_dst_max: 0,
+            wr_min: 0xFFFF_FFFF,
+            wr_max: 0,
+            xfer_writes: 0,
+            dma_src_min: 0xFFFF_FFFF,
+            dma_src_max: 0,
+            dma_nonzero: 0,
+            dma_probe_done: false,
+            samples_total: 0,
+            debug_events: false,
+            mix_raw_peak: 0,
+            mix_nonzero: 0,
             addr: [0; VOICES],
             loop_addr: [0; VOICES],
             counter: [0; VOICES],
@@ -96,6 +126,17 @@ impl Spu {
             }
         }
         self.key_on_count += 1;
+        if mask & 0x00FF_FFFF != 0 {
+            self.key_on_nonzero += 1;
+            self.last_nonzero_mask = mask & 0x00FF_FFFF;
+            if self.debug_events {
+                eprintln!(
+                    "[spu-kon] mask=0x{:06X} sample={}",
+                    mask & 0x00FF_FFFF,
+                    self.samples_total
+                );
+            }
+        }
         if self.log < 80 {
             self.log += 1;
             eprintln!("[spu] key-on mask=0x{:06X}", mask & 0xFFFFFF);
@@ -110,6 +151,13 @@ impl Spu {
             }
         }
         self.key_off_count += 1;
+        if mask & 0x00FF_FFFF != 0 && self.debug_events {
+            eprintln!(
+                "[spu-koff] mask=0x{:06X} sample={}",
+                mask & 0x00FF_FFFF,
+                self.samples_total
+            );
+        }
         if self.log < 80 {
             self.log += 1;
             eprintln!("[spu] key-off mask=0x{:06X}", mask & 0xFFFFFF);
@@ -118,7 +166,18 @@ impl Spu {
 
     fn start_voice(&mut self, v: usize) {
         let b = Self::voice_start(v);
-        let start = (self.regs[b + 3] as u32 & 0xFFFF) * 8;
+        let mut start = (self.regs[b + 3] as u32 & 0xFFFF) * 8;
+        // Todas as amostras do jogo tem um bloco inicial de 16 bytes zerado
+        // antes do primeiro bloco ADPCM real. Se pularmos esse bloco, a nota
+        // ja' comeca audivel (e o retrigger do sequenciador nao a mantem muda).
+        let a0 = (start as usize) & 0x7_FFFF;
+        if a0 + 16 < self.ram.len()
+            && self.ram[a0] == 0
+            && self.ram[a0 + 1] == 0
+            && self.ram[a0 + 16] != 0
+        {
+            start = (start + 16) & 0x7_FFFF;
+        }
         self.addr[v] = start & 0x7_FFFF;
         self.loop_addr[v] = self.addr[v];
         self.counter[v] = 0;
@@ -224,6 +283,7 @@ impl Spu {
 
     /// Gera `frames` amostras estéreo entrelaçadas (L,R) a 44100 Hz.
     pub fn mix(&mut self, frames: usize) {
+        self.samples_total += frames as u64;
         let main_l = self.regs[0xC0] as i16 as i32;
         let main_r = self.regs[0xC1] as i16 as i32;
         self.out.reserve(frames * 2);
@@ -252,6 +312,10 @@ impl Spu {
                 }
                 let idx = idx.min(27);
                 let s = self.buf[v][idx] as i64;
+                if s != 0 {
+                    self.mix_nonzero += 1;
+                }
+                self.mix_raw_peak = self.mix_raw_peak.max((s as i32).abs());
                 let env = self.env[v].max(0) as i64;
                 let vl = self.regs[b] as i16 as i64;
                 let vr = self.regs[b + 1] as i16 as i64;
@@ -268,6 +332,55 @@ impl Spu {
 
     pub fn take_output(&mut self) -> Vec<i16> {
         std::mem::take(&mut self.out)
+    }
+
+    /// (vozes ativas, maior envelope, primeira voz ativa)
+    pub fn active_stats(&self) -> (usize, i32, usize) {
+        let mut n = 0usize;
+        let mut maxenv = 0i32;
+        let mut first = usize::MAX;
+        for v in 0..VOICES {
+            if self.keyed[v] && self.phase[v] != PHASE_OFF {
+                n += 1;
+                if self.env[v] > maxenv {
+                    maxenv = self.env[v];
+                }
+                if first == usize::MAX {
+                    first = v;
+                }
+            }
+        }
+        (n, maxenv, if first == usize::MAX { 0 } else { first })
+    }
+
+    pub fn voice_regs(&self, v: usize) -> [u16; 8] {
+        let b = Self::voice_start(v);
+        let mut r = [0u16; 8];
+        r.copy_from_slice(&self.regs[b..b + 8]);
+        r
+    }
+
+    pub fn voice_env(&self, v: usize) -> i32 {
+        self.env[v]
+    }
+
+    /// (addr, counter, pitch, phase, buf[0..4])
+    pub fn voice_state(&self, v: usize) -> (u32, u32, u16, u8, [i16; 4]) {
+        let b = Self::voice_start(v);
+        let mut b4 = [0i16; 4];
+        b4.copy_from_slice(&self.buf[v][0..4]);
+        (self.addr[v], self.counter[v], self.regs[b + 2], self.phase[v], b4)
+    }
+
+    /// Pico do bloco ADPCM apontado pelo endereco de inicio da voz.
+    pub fn voice_block_peak(&self, v: usize) -> i32 {
+        let addr = (self.addr[v] as usize) & 0x7_FFE0;
+        let mut peak = 0i32;
+        for &s in &self.buf[v] {
+            peak = peak.max((s as i32).abs());
+        }
+        let _ = addr;
+        peak
     }
 
     pub fn write(&mut self, phys: u32, val: u32, width: usize) {
@@ -298,6 +411,7 @@ impl Spu {
             }
             0x1A6 => {
                 self.transfer_addr = ((self.regs[idx] as u32) & 0xFFFF) * 8;
+                self.xfer_writes += 1;
             }
             0x1A8 => {
                 let a = (self.transfer_addr as usize) & 0x7_FFFF;
@@ -306,6 +420,8 @@ impl Spu {
                     self.ram[a] = (v & 0xFF) as u8;
                     self.ram[a + 1] = (v >> 8) as u8;
                     self.transfer_addr = ((a + 2) as u32) & 0x7_FFFF;
+                    self.wr_min = self.wr_min.min(a as u32);
+                    self.wr_max = self.wr_max.max((a + 1) as u32);
                 }
             }
             _ => {}
@@ -343,6 +459,21 @@ impl Spu {
                 break;
             }
             self.ram[dst..dst + 4].copy_from_slice(&main_ram[src..src + 4]);
+            self.dma_nonzero += main_ram[src..src + 4].iter().filter(|b| **b != 0).count() as u64;
+            if !self.dma_probe_done && (0x21F50..0x21F70).contains(&dst) {
+                self.dma_probe_done = true;
+                let end = (src + 16).min(main_ram.len());
+                eprintln!(
+                    "[spu-dma] dst=0x{:X} src=0x{:X} src16={:02X?}",
+                    dst,
+                    src,
+                    &main_ram[src..end]
+                );
+            }
+            self.dma_src_min = self.dma_src_min.min(src as u32);
+            self.dma_src_max = self.dma_src_max.max((src + 3) as u32);
+            self.dma_dst_min = self.dma_dst_min.min(dst as u32);
+            self.dma_dst_max = self.dma_dst_max.max((dst + 3) as u32);
             src += 4;
             dst += 4;
             self.dma_words += 1;
