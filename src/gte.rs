@@ -7,6 +7,7 @@
 //! cartoes vizinhos do carrossel de aparecerem.
 
 #[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Gte {
     pub dr: [u32; 32],
     pub cr: [u32; 32],

@@ -8,6 +8,7 @@ mod generated_synth;
 #[cfg(test)]
 mod lifter_synth;
 mod gpu;
+mod savestate;
 mod gte;
 mod hle;
 mod iso;
@@ -35,6 +36,12 @@ struct Shared {
     vsync: AtomicU32,
     /// Amostras estéreo entrelaçadas (i16) aguardando a placa de som.
     audio: Mutex<std::collections::VecDeque<i16>>,
+    /// Pedidos de save state vindos da janela (F1 salva, F2 carrega).
+    save_req: AtomicU32,
+    load_req: AtomicU32,
+    /// Aviso na tela: 1 salvo, 2 carregado, 3 erro ao salvar, 4 erro ao carregar.
+    toast: AtomicU32,
+    toast_vsync: AtomicU32,
 }
 
 const EXE_PATH: &str = "assets/SLPS_035.53";
@@ -338,7 +345,115 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     let mut gs_moveimg2: u64 = 0;      // 0x80041C18
     let mut gs_moveimg: u64 = 0;       // 0x8003F690
     let mut gs_gpucw: u64 = 0;         // 0x80041EA8
+    let mut save_pending_since: Option<u64> = None;
+    let auto_save_on = std::env::var("AUTO_SAVE").map_or(true, |v| v != "0");
+    let mut auto_save_next: u32 = 1200;
+    let mut auto_save_slot: u32 = 0;
+    let trace_pcs: Vec<u32> = std::env::var("TRACE_PC").map(|v| v.split(',').filter_map(|t| u32::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default();
+    let trace_from: u32 = std::env::var("TRACE_FROM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let trace_to: u32 = std::env::var("TRACE_TO").ok().and_then(|v| v.parse().ok()).unwrap_or(u32::MAX);
+    let mut trace_n = 0u32;
+    let watch_on = memory::ram_watch_range().is_some();
+    let pc_sample_from: Option<u32> = std::env::var("PC_SAMPLE_FROM").ok().and_then(|v| v.parse().ok());
+    let mut save_at: Option<(u32, String)> = std::env::var("SAVE_STATE_AT").ok().and_then(|v| {
+        let mut it = v.splitn(2, ':');
+        let vs: u32 = it.next()?.trim().parse().ok()?;
+        Some((vs, it.next().unwrap_or(savestate::DEFAULT_PATH).to_string()))
+    });
+    if let Ok(p) = std::env::var("LOAD_STATE") {
+        match savestate::load(&p, &mut cpu, &mut mem, &mut hle) {
+            Ok(()) => {
+                last_vsync = hle.vsync;
+                println!("[savestate] carregado {} (vsync={} pc=0x{:08X})", p, hle.vsync, cpu.pc);
+            }
+            Err(e) => println!("[savestate] ERRO ao carregar: {}", e),
+        }
+    }
     for i in 0..max_steps {
+        // SAVE_STATE_AT=vsync[:arquivo]: salva automaticamente (automacao).
+        if save_at.as_ref().map_or(false, |(v, _)| hle.vsync >= *v) && hle.cb_depth == 0 && hle.vblank_queue.is_empty() {
+            let (_, p) = save_at.take().unwrap();
+            match savestate::save(&p, &cpu, &mem, &hle) {
+                Ok(n) => println!("[savestate] salvo em {} ({} KB, vsync={})", p, n / 1024, hle.vsync),
+                Err(e) => println!("[savestate] ERRO ao salvar: {}", e),
+            }
+        }
+        // Save state no topo do laco (o codigo recompilado ja' terminou o passo).
+        // Prefere fora de callback; se o jogo estiver preso dentro de um, salva
+        // assim mesmo depois de ~20M instrucoes (arquivo marcado "_travado").
+        if let Some(sh) = &shared {
+            let idle = hle.cb_depth == 0 && hle.vblank_queue.is_empty();
+            if sh.save_req.load(Ordering::Relaxed) != 0 {
+                let since = *save_pending_since.get_or_insert(i);
+                let forced = !idle && i - since > 20_000_000;
+                if idle || forced {
+                    sh.save_req.store(0, Ordering::Relaxed);
+                    save_pending_since = None;
+                    let path = format!(
+                        "savestates/estado_{:06}{}.state",
+                        hle.vsync,
+                        if forced { "_travado" } else { "" }
+                    );
+                    let res = savestate::save(&path, &cpu, &mem, &hle)
+                        .and_then(|n| savestate::save(savestate::DEFAULT_PATH, &cpu, &mem, &hle).map(|_| n));
+                    match res {
+                        Ok(n) => {
+                            println!("[savestate] salvo em {} ({} KB, vsync={}, pc=0x{:08X}, cb_depth={})", path, n / 1024, hle.vsync, cpu.pc, hle.cb_depth);
+                            sh.toast.store(1, Ordering::Relaxed);
+                            sh.toast_vsync.store(hle.vsync, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            println!("[savestate] ERRO ao salvar: {}", e);
+                            sh.toast.store(3, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+            // Save automatico em rodizio: a cada 1200 vsyncs (~20 s) grava
+            // savestates/auto_N.state (N = 0..5), para sempre haver um estado
+            // recente quando um bug aparece. AUTO_SAVE=0 desliga.
+            if idle && auto_save_on && (hle.vsync >= auto_save_next || auto_save_next > hle.vsync + 1200) {
+                auto_save_next = hle.vsync + 1200;
+                let path = format!("savestates/auto_{}.state", auto_save_slot % 6);
+                auto_save_slot += 1;
+                if let Err(e) = savestate::save(&path, &cpu, &mem, &hle) {
+                    println!("[savestate] ERRO no save automatico: {}", e);
+                }
+            }
+            if idle && sh.load_req.swap(0, Ordering::Relaxed) != 0 {
+                match savestate::load(savestate::DEFAULT_PATH, &mut cpu, &mut mem, &mut hle) {
+                    Ok(()) => {
+                        last_vsync = hle.vsync;
+                        println!("[savestate] carregado {} (vsync={})", savestate::DEFAULT_PATH, hle.vsync);
+                        sh.toast.store(2, Ordering::Relaxed);
+                        sh.toast_vsync.store(hle.vsync, Ordering::Relaxed);
+                    }
+                    Err(e) => {
+                        println!("[savestate] ERRO ao carregar: {}", e);
+                        sh.toast.store(4, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        // TRACE_PC=hex,hex TRACE_FROM/TRACE_TO=vsync: loga argumentos e 8 words
+        // em a0 a cada vez que o PC passa por um desses enderecos.
+        if !trace_pcs.is_empty() && hle.vsync >= trace_from && hle.vsync <= trace_to && trace_pcs.contains(&cpu.pc) && trace_n < 400 {
+            trace_n += 1;
+            let a0 = cpu.regs[4];
+            let words: Vec<String> = (0..8).map(|k| format!("{:08X}", mem.read_u32(a0.wrapping_add(4 * k)))).collect();
+            println!(
+                "[tpc] vs={} pc=0x{:08X} ra=0x{:08X} a0=0x{:08X} a1=0x{:08X} a2=0x{:08X} a3=0x{:08X} [a0]: {}",
+                hle.vsync, cpu.pc, cpu.regs[31], a0, cpu.regs[5], cpu.regs[6], cpu.regs[7], words.join(" ")
+            );
+        }
+        // PC_SAMPLE_FROM=vsync: amostra o PC a cada 997 instrucoes (onde o jogo
+        // passa o tempo quando "trava" sem crashar).
+        if pc_sample_from.map_or(false, |v| hle.vsync >= v) && i % 997 == 0 {
+            println!("[pcs] {:08X} {:08X}", cpu.pc, cpu.read_reg(31));
+        }
+        if watch_on {
+            memory::CUR_PC.store(cpu.pc, Ordering::Relaxed);
+        }
         last_pc = cpu.pc;
         if pc_hist.len() >= 48 {
             pc_hist.pop_front();
@@ -2274,7 +2389,12 @@ async fn window_loop() {
         state: AtomicU32::new(0xFFFF_FFFF),
         vsync: AtomicU32::new(0),
         audio: Mutex::new(std::collections::VecDeque::new()),
+        save_req: AtomicU32::new(0),
+        load_req: AtomicU32::new(0),
+        toast: AtomicU32::new(0),
+        toast_vsync: AtomicU32::new(0),
     });
+    let mut toast_shown: (u32, f64) = (0, 0.0);
     let _audio = setup_audio(shared.clone());
     let sh = shared.clone();
     std::thread::spawn(move || run_game(u64::MAX, Some(sh)));
@@ -2316,6 +2436,13 @@ async fn window_loop() {
     let mut confirm_at: Option<u32> = None;
 
     loop {
+        // Save state: F1 salva, F2 carrega (savestates/slot1.state).
+        if is_key_pressed(KeyCode::F1) {
+            shared.save_req.store(1, Ordering::Relaxed);
+        }
+        if is_key_pressed(KeyCode::F2) {
+            shared.load_req.store(1, Ordering::Relaxed);
+        }
         if is_quit_requested() || is_key_pressed(KeyCode::Escape) {
             break;
         }
@@ -2391,15 +2518,26 @@ async fn window_loop() {
             }
             // AUTO_BOARD_KEY=20: no board aperta ○ (confirma o dialogo de missao
             // e as escolhas) em vez de START. AUTO_BOARD_RATE = intervalo.
-            let board_key: u32 = std::env::var("AUTO_BOARD_KEY")
+            // Aceita uma lista "20,2000,20,4000": um botao por aperto, em ciclo
+            // (para andar no tabuleiro: confirmar, direcao, confirmar...).
+            let board_keys: Vec<u32> = std::env::var("AUTO_BOARD_KEY")
                 .ok()
-                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
-                .unwrap_or(0x0800);
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|t| u32::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
             let board_rate: u32 = std::env::var("AUTO_BOARD_RATE")
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(300);
             if st == 3 && vs > 3000 && (vs % board_rate) < 3 {
+                let board_key = if board_keys.is_empty() {
+                    0x0800
+                } else {
+                    board_keys[((vs / board_rate) as usize) % board_keys.len()]
+                };
                 pad |= board_key; // START (padrao) ou AUTO_BOARD_KEY no board
             }
         }
@@ -2512,6 +2650,25 @@ async fn window_loop() {
                 }
             }
         }
+        // INPUT_SCRIPT="vsync:botao_hex:duracao,...": aperta botoes em vsyncs
+        // exatos (reproduzir bugs a partir de um save state).
+        if let Ok(script) = std::env::var("INPUT_SCRIPT") {
+            let vs = shared.vsync.load(Ordering::Relaxed);
+            for item in script.split(',') {
+                let f: Vec<&str> = item.split(':').collect();
+                if f.len() == 3 {
+                    if let (Ok(v), Ok(m), Ok(d)) = (
+                        f[0].trim().parse::<u32>(),
+                        u32::from_str_radix(f[1].trim().trim_start_matches("0x"), 16),
+                        f[2].trim().parse::<u32>(),
+                    ) {
+                        if vs >= v && vs < v + d {
+                            pad |= m;
+                        }
+                    }
+                }
+            }
+        }
         shared.pad.store(pad, Ordering::Relaxed);
 
         if !no_render {
@@ -2537,6 +2694,23 @@ async fn window_loop() {
                 18.0,
                 WHITE,
             );
+            draw_text("F1 = salvar estado   F2 = carregar estado", 10.0, 42.0, 18.0, WHITE);
+            // Aviso de save state por ~2,5 s.
+            let t = shared.toast.swap(0, Ordering::Relaxed);
+            if t != 0 {
+                toast_shown = (t, get_time());
+            }
+            if toast_shown.0 != 0 && get_time() - toast_shown.1 < 2.5 {
+                let vs = shared.toast_vsync.load(Ordering::Relaxed);
+                let msg = match toast_shown.0 {
+                    1 => format!("Estado salvo (savestates/estado_{:06}...)", vs),
+                    2 => format!("Estado carregado (vsync {})", vs),
+                    3 => "ERRO ao salvar estado (veja o console)".to_string(),
+                    _ => "ERRO ao carregar estado (savestates/slot1.state existe?)".to_string(),
+                };
+                draw_rectangle(6.0, 50.0, 10.0 + msg.len() as f32 * 9.0, 26.0, Color::new(0.0, 0.0, 0.0, 0.7));
+                draw_text(&msg, 12.0, 69.0, 20.0, YELLOW);
+            }
         }
         next_frame().await;
         // Cede CPU ao thread do jogo (a janela nao pode monopolizar um core).

@@ -5,6 +5,7 @@ use std::io::{self, Write};
 const VRAM_W: usize = 1024;
 const VRAM_H: usize = 512;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Gpu {
     pub vram: Vec<u16>,
     gp0: Vec<u32>,
@@ -31,8 +32,10 @@ pub struct Gpu {
     pub rect_count: u64,
     pub upload_count: u64,
     pub poly_count: u64,
+    #[serde(with = "serde_big_array::BigArray")]
     pub op_count: [u64; 256],
     last_cmd: u8,
+    #[serde(with = "serde_big_array::BigArray")]
     pub desync_after: [u64; 256],
     desync_prints: u32,
     last_words: Vec<u32>,
@@ -1403,6 +1406,18 @@ impl Gpu {
                 self.vram[i] = pixels[si];
             }
         }
+    }
+
+    /// Depois de carregar um save state: mantem as opcoes de diagnostico desta
+    /// sessao (variaveis de ambiente), nao as de quem salvou.
+    pub fn keep_runtime_options(&mut self, cur: &Gpu) {
+        self.trace_area = cur.trace_area;
+        self.sanitize_area = cur.sanitize_area;
+        self.trace_dma = cur.trace_dma;
+        self.spr_at = cur.spr_at;
+        self.spr_lo = cur.spr_lo;
+        self.spr_hi = cur.spr_hi;
+        self.spr_prints = 0;
     }
 
     /// Tira a "foto" da area exibida no instante do VSync. A janela e os dumps

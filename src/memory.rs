@@ -10,6 +10,35 @@ pub const SCRATCHPAD_SIZE: usize = 1024;
 pub const RAM_BASE: u32 = 0x8000_0000;
 pub const SCRATCHPAD_BASE: u32 = 0x1F80_0000;
 
+/// PC da instrucao em execucao (so' atualizado com WATCH_RAM ligado).
+pub static CUR_PC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// WATCH_RAM=endereco_hex,tamanho: loga escritas que tocam esse intervalo.
+pub fn ram_watch_range() -> Option<(usize, usize)> {
+    static R: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *R.get_or_init(|| {
+        let v = std::env::var("WATCH_RAM").ok()?;
+        let mut it = v.split(',');
+        let a = u32::from_str_radix(it.next()?.trim().trim_start_matches("0x"), 16).ok()? & 0x1F_FFFF;
+        let n: usize = it.next().and_then(|t| t.trim().parse().ok()).unwrap_or(4);
+        Some((a as usize, n))
+    })
+}
+
+#[inline(always)]
+fn ram_watch(off: usize, width: usize, val: u32) {
+    if let Some((a, n)) = ram_watch_range() {
+        if off < a + n && a < off + width {
+            eprintln!(
+                "[watch] escrita 0x{:08X} ({} bytes) = 0x{:X} pc~0x{:08X}",
+                0x8000_0000 + off as u32, width, val,
+                CUR_PC.load(std::sync::atomic::Ordering::Relaxed)
+            );
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Memory {
     pub ram: Vec<u8>,
     pub scratchpad: Vec<u8>,
@@ -278,6 +307,7 @@ impl Memory {
     pub fn write_u8(&mut self, addr: u32, val: u8) {
         let phys = Self::translate_addr(addr);
         if let Some(off) = Self::ram_offset(addr) {
+            ram_watch(off, 1, val as u32);
             self.ram[off] = val;
         } else if Self::is_scratchpad(phys) {
             self.scratchpad[(phys - SCRATCHPAD_BASE) as usize] = val;
@@ -290,6 +320,7 @@ impl Memory {
         let phys = Self::translate_addr(addr);
         if let Some(off) = Self::ram_offset(addr) {
             if off + 1 < self.ram.len() {
+                ram_watch(off, 2, val as u32);
                 LittleEndian::write_u16(&mut self.ram[off..], val);
             }
         } else if Self::is_scratchpad(phys) && phys + 1 < SCRATCHPAD_BASE + SCRATCHPAD_SIZE as u32 {
@@ -303,6 +334,7 @@ impl Memory {
         let phys = Self::translate_addr(addr);
         if let Some(off) = Self::ram_offset(addr) {
             if off + 3 < self.ram.len() {
+                ram_watch(off, 4, val);
                 LittleEndian::write_u32(&mut self.ram[off..], val);
             }
         } else if Self::is_scratchpad(phys) && phys + 3 < SCRATCHPAD_BASE + SCRATCHPAD_SIZE as u32 {

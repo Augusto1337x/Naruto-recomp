@@ -7,6 +7,7 @@ use crate::gte::Gte;
 pub const CB_TRAMPOLINE: u32 = 0xDEAD_0000;
 
 #[derive(Debug, Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct CpuContext {
     pub regs: [u32; 32],
     pub hi: u32,

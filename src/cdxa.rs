@@ -28,6 +28,7 @@ fn bin_to_bcd(v: u8) -> u8 {
     ((v / 10) << 4) | (v % 10)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct CdXa {
     pub mode: u8,
     pub filter_file: u8,
@@ -49,6 +50,7 @@ pub struct CdXa {
     cur_file: u8,
     cur_chan: u8,
     cur_set: bool,
+    #[serde(skip)]
     file: Option<File>,
 
     pub sectors_read: u64,

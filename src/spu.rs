@@ -80,9 +80,11 @@ fn vol_gain(reg: u16, last: i32) -> i32 {
 /// Diagnostico: quantas vezes o jogo leu ENVX (voz +0xC).
 pub static ENVX_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Spu {
     pub ram: Vec<u8>,
     /// 0x1F801C00..0x1F801DFF em palavras de 16 bits.
+    #[serde(with = "serde_big_array::BigArray")]
     pub regs: [u16; 0x100],
     pub transfer_addr: u32,
     pub log: u32,
@@ -494,6 +496,13 @@ impl Spu {
             }
             _ => {}
         }
+    }
+
+    /// Depois de carregar um save state: mantem as opcoes desta sessao.
+    pub fn keep_runtime_options(&mut self, cur: &Spu) {
+        self.solo = cur.solo;
+        self.no_reverb = cur.no_reverb;
+        self.debug_events = cur.debug_events;
     }
 
     // ---------------- Reverb (psx-spx "SPU Reverb Formula") ----------------

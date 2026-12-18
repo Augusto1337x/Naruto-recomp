@@ -6,6 +6,7 @@ const SECTOR: u64 = 2352;
 const DATA_OFF: u64 = 24;
 
 #[derive(Clone)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct DiscFile {
     pub name: String,
     pub lba: u32,

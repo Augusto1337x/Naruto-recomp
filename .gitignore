@@ -39,3 +39,7 @@ Thumbs.db
 
 # target de diagnostico
 /target_diag/
+
+# saidas locais (nao fazem parte do repo)
+Claude outputs/
+savestates/

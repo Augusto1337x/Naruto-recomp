@@ -100,6 +100,15 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
     let st5 = mem.read_u32(sp.wrapping_add(16));
     let st6 = mem.read_u32(sp.wrapping_add(20));
     let st7 = mem.read_u32(sp.wrapping_add(24));
+    // LOG_HLE_FROM=vsync: loga toda chamada HLE a partir desse vsync (exceto VSync).
+    if let Some(from) = std::env::var("LOG_HLE_FROM").ok().and_then(|v| v.parse::<u32>().ok()) {
+        if hle.vsync >= from && name != "VSync" {
+            eprintln!(
+                "[hle] vs={} {} ra=0x{:08X} a0=0x{:08X} a1=0x{:08X} a2=0x{:08X} a3=0x{:08X} stk5=0x{:08X}",
+                hle.vsync, name, cpu.read_reg(31), a0, a1, a2, a3, st5
+            );
+        }
+    }
     if hle.verbose
         && hle.calls.len() < 800
         && (a3 != 0 || matches!(name, "ReadById" | "ReadFileByName" | "ReadFileById" | "CdRead"))
@@ -414,14 +423,16 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
             }
             cpu.write_reg(2, 0)
         }
-        "CdBusy" => cpu.write_reg(
-            2,
-            if hle.read_queue.is_empty() && hle.cb_queue.is_empty() {
-                0
-            } else {
-                1
-            },
-        ),
+        "CdBusy" => {
+            // 0x8001796C original: return carregador(0x800891E8) != 0. O estado
+            // 2 ("dados lidos, falta subir para a SPU") so' volta a 0 no
+            // VSyncCallback, que faz o PoolFree do buffer. Antes o HLE so'
+            // olhava as filas: o jogo seguia com o buffer ainda preso e o
+            // proximo PoolAlloc (fiel ao original) falhava.
+            let estado = mem.read_u32(0x8008_91E8);
+            let ocupado = !hle.read_queue.is_empty() || !hle.cb_queue.is_empty() || estado != 0;
+            cpu.write_reg(2, ocupado as u32);
+        }
         "InitHeap3" => {
             if std::env::var("LOG_HEAP").is_ok() {
                 eprintln!(
@@ -439,7 +450,33 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                 hle.heap_ptr = a0;
                 hle.heap_end = a0.saturating_add(a1);
                 hle.heap_free.clear();
+                heap3::init(mem, a0, a1);
             }
+            cpu.write_reg(2, 0);
+        }
+        "malloc3" if heap3::ativo(mem) => {
+            let r = heap3::malloc(mem, a0);
+            if std::env::var("LOG_HEAP").is_ok() {
+                eprintln!("[heap] malloc3(0x{:X}) -> 0x{:08X} ra=0x{:08X}", a0, r, cpu.read_reg(31));
+            }
+            cpu.write_reg(2, r);
+        }
+        "free3" if heap3::ativo(mem) => {
+            if std::env::var("LOG_HEAP").is_ok() {
+                eprintln!("[heap] free3(0x{:08X}) ra=0x{:08X}", a0, cpu.read_reg(31));
+            }
+            heap3::free(mem, a0);
+            cpu.write_reg(2, 0);
+        }
+        "PoolAlloc" if heap3::ativo(mem) => {
+            let r = heap3::pool_alloc(mem, cpu.read_reg(28), a0);
+            if r == 0 {
+                eprintln!("[heap] PoolAlloc(0x{:X}) FALHOU ra=0x{:08X} (vsync={})", a0, cpu.read_reg(31), hle.vsync);
+            }
+            cpu.write_reg(2, r);
+        }
+        "PoolFree" if heap3::ativo(mem) => {
+            heap3::pool_free(mem, cpu.read_reg(28), a0);
             cpu.write_reg(2, 0);
         }
         "malloc3" => {
@@ -483,12 +520,17 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                 if hdr > 1 {
                     let size8 = (hdr - 1) & 0x1FFF_FFFF;
                     let size8 = size8.wrapping_mul(8);
-                    hle.heap_free.push((p.wrapping_sub(8), size8.saturating_add(8)));
+                    // Mesma protecao do PoolFree: liberacao dupla e' ignorada
+                    // (senao o bloco ia para a lista 2x e era entregue a 2 donos).
+                    hle.heap_release(p.wrapping_sub(8), size8.saturating_add(8));
                 }
             }
             cpu.write_reg(2, 0);
         }
         "PoolAlloc" => {
+            // Junta blocos livres vizinhos antes de procurar (tambem conserta
+            // listas ja' fragmentadas vindas de um save state antigo).
+            hle.heap_coalesce();
             let size8 = (a0 + 7) & !7;
             let total = size8.saturating_add(8);
             let mut block = 0u32;
@@ -511,26 +553,30 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                 mem.write_u32(block.wrapping_add(4), size8 / 8 + 1);
                 block.wrapping_add(8)
             } else {
+                let maior = hle.heap_free.iter().map(|b| b.1).max().unwrap_or(0);
+                let livre: u32 = hle.heap_free.iter().map(|b| b.1).sum();
+                eprintln!(
+                    "[heap] PoolAlloc(0x{:X}) FALHOU ra=0x{:08X}: ptr=0x{:08X} fim=0x{:08X} (resta 0x{:X}), {} blocos livres somando 0x{:X}, maior 0x{:X}",
+                    a0, cpu.read_reg(31), hle.heap_ptr, hle.heap_end,
+                    hle.heap_end.saturating_sub(hle.heap_ptr), hle.heap_free.len(), livre, maior
+                );
                 0
             };
             hle.pool_saved_heap = ret;
             cpu.write_reg(2, ret);
         }
         "PoolFree" => {
-            let p = a0;
-            if p < 8 && hle.pool_saved_heap >= 8 {
+            let p = if a0 < 8 && hle.pool_saved_heap >= 8 {
                 // Alguns callers nao passam o ponteiro; usa o ultimo pool.
-                let p = hle.pool_saved_heap;
+                hle.pool_saved_heap
+            } else {
+                a0
+            };
+            if p >= 8 {
                 let hdr = mem.read_u32(p.wrapping_sub(4));
                 if hdr > 1 {
                     let size8 = (hdr - 1).wrapping_mul(8);
-                    hle.heap_free.push((p.wrapping_sub(8), size8.saturating_add(8)));
-                }
-            } else if p >= 8 {
-                let hdr = mem.read_u32(p.wrapping_sub(4));
-                if hdr > 1 {
-                    let size8 = (hdr - 1).wrapping_mul(8);
-                    hle.heap_free.push((p.wrapping_sub(8), size8.saturating_add(8)));
+                    hle.heap_release(p.wrapping_sub(8), size8.saturating_add(8));
                 }
             }
             hle.pool_saved_heap = 0;
@@ -793,6 +839,7 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct FileHandle {
     data: Vec<u8>,
     pos: usize,
@@ -800,7 +847,7 @@ struct FileHandle {
 
 /// Pedido de leitura de CD enfileirado. A copia para a RAM so acontece no
 /// momento de disparar o callback (FIFO), como no hardware real.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct ReadReq {
     pub lba: u32,
     pub dest: u32,
@@ -809,7 +856,10 @@ pub struct ReadReq {
     pub arg: u32,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Hle {
+    /// Arquivos do disco (cache do boot): fora do save state, reaproveitados.
+    #[serde(skip)]
     pub files: Vec<(String, Vec<u8>)>,    pub iso_files: Vec<DiscFile>,
     pub disc_path: String,
     fds: Vec<Option<FileHandle>>,
@@ -876,6 +926,53 @@ pub struct Hle {
 }
 
 impl Hle {
+    /// Devolve um bloco ao heap: ignora liberacao dupla (sobreposicao com um
+    /// bloco ja' livre), junta com os vizinhos e recua o ponteiro do heap se o
+    /// bloco encosta nele. Antes so' empilhava o bloco: com o tempo o heap
+    /// ficava picado (ex.: 192 KB livres em 22 pedacos, maior 39 KB) e o
+    /// PoolAlloc de 46 KB do efeito de cristal/barreira falhava -> o tabuleiro
+    /// ficava esperando um callback que nunca vinha (jogo "congelado").
+    pub fn heap_release(&mut self, start: u32, size: u32) {
+        if size == 0 {
+            return;
+        }
+        let end = start.saturating_add(size);
+        if self.heap_free.iter().any(|&(a, s)| start < a.saturating_add(s) && a < end) {
+            eprintln!("[heap] liberacao dupla/sobreposta ignorada: 0x{:08X}+0x{:X} (vsync={})", start, size, self.vsync);
+            return;
+        }
+        self.heap_free.push((start, size));
+        self.heap_coalesce();
+    }
+
+    /// Ordena a lista de livres, junta blocos contiguos e devolve ao ponteiro
+    /// do heap o bloco que terminar exatamente nele.
+    pub fn heap_coalesce(&mut self) {
+        if self.heap_free.is_empty() {
+            return;
+        }
+        self.heap_free.sort_unstable_by_key(|b| b.0);
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(self.heap_free.len());
+        for &(a, s) in &self.heap_free {
+            if let Some(last) = merged.last_mut() {
+                if last.0.saturating_add(last.1) == a {
+                    last.1 += s;
+                    continue;
+                }
+            }
+            merged.push((a, s));
+        }
+        while let Some(&(a, s)) = merged.last() {
+            if a.saturating_add(s) == self.heap_ptr && a >= self.heap_start {
+                self.heap_ptr = a;
+                merged.pop();
+            } else {
+                break;
+            }
+        }
+        self.heap_free = merged;
+    }
+
     /// Chamar 1x por VSync com o estado segurado atual do pad.
     pub fn pad_tick(&mut self, now: u32) {
         const DELAY: u16 = 20; // frames ate comecar a repetir
@@ -1058,9 +1155,14 @@ impl Hle {
         if self.intr_cbs[0] != 0 && !matches!(cur_state, 1 | 39) {
             self.vblank_queue.push_back((self.intr_cbs[0], 0));
         }
-        // Callback principal do jogo (VSyncCallback 0x8001205C), so' nos
-        // estados de jogo (no titulo altera o fluxo title->menu).
-        if self.vblank_cb != 0 && matches!(cur_state, 2 | 3 | 4 | 7 | 8 | 9) {
+        // Callback principal do jogo (VSyncCallback 0x8001205C): no hardware
+        // roda em todo vblank, em TODOS os estados. Ja' ficou de fora da
+        // batalha (5: fade de 0x80071868 parado) e do boot/logo/titulo
+        // (39, 1, 0): e' ele (0x8001777C) que termina o envio do VAB para a
+        // SPU e faz o PoolFree do buffer (carregador 0x800891E8: 2 -> 0).
+        // Sem isso as vozes do titulo (nome do jogo, "dattebayo") so'
+        // tocavam depois de ir ao menu e voltar, e o CdBusy fiel travava o boot.
+        if self.vblank_cb != 0 && cur_state < 64 {
             self.vblank_queue.push_back((self.vblank_cb, 0));
         }
     }
@@ -1245,5 +1347,217 @@ pub fn handle_bios(vec: u8, func: u8, cpu: &mut CpuContext, mem: &mut Memory, hl
             }
             cpu.write_reg(2, 0);
         }
+    }
+}
+
+
+/// malloc3/free3/InitHeap3 e PoolAlloc/PoolFree identicos aos do executavel
+/// (0x80035AA8.., 0x8002DF30..): lista livre circular estilo K&R, unidades de
+/// 8 bytes, header {next, units} 8 bytes antes do bloco, e malloc3 CORTA DO
+/// FIM do bloco livre (o heap cresce de cima para baixo). O layout da memoria
+/// precisa ser igual ao do PS1: o jogo tem escritas fora dos limites (ex.: o
+/// evento do "封印の書" escreve em jogadores[0xFF].campo_22, 0x8F92 bytes
+/// depois do bloco dos jogadores) que no console caem em memoria inofensiva e
+/// no alocador antigo (de baixo para cima) corrompiam a tabela de animacao do
+/// personagem -> 1600 sprites num quadro -> buffer de pacotes estourava por
+/// cima dos jogadores -> "1回休み" em loop com o fundo preto.
+pub mod heap3 {
+    use crate::memory::Memory;
+
+    /// Variavel `freep` do malloc3 original.
+    const FREEP: u32 = 0x8006_5C6C;
+    /// Estrutura do pool (0x8002DDEC grava {base, tamanho, usado, contagem}).
+    const POOL: u32 = 0x800A_2918;
+
+    /// Save states antigos nao tem a lista do malloc3 na RAM (freep == 0):
+    /// eles continuam no alocador antigo ate' o jogo chamar InitHeap3 de novo.
+    pub fn ativo(mem: &mut Memory) -> bool {
+        mem.read_u32(FREEP) != 0
+    }
+
+    pub fn init(mem: &mut Memory, base: u32, size: u32) {
+        let size = size & !7;
+        let fim = base.wrapping_add(size).wrapping_sub(8);
+        mem.write_u32(fim, base);
+        mem.write_u32(fim.wrapping_add(4), 0);
+        mem.write_u32(base, fim);
+        mem.write_u32(FREEP, base);
+        mem.write_u32(base.wrapping_add(4), ((size + 7) >> 3).wrapping_sub(1));
+    }
+
+    pub fn malloc(mem: &mut Memory, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        let nunits = ((n + 7) & !7) / 8 + 1;
+        let freep = mem.read_u32(FREEP);
+        let mut prevp = freep;
+        let mut p = mem.read_u32(prevp);
+        // Limite de seguranca contra lista corrompida (o original travaria).
+        for _ in 0..100_000 {
+            let units = mem.read_u32(p.wrapping_add(4));
+            if (units as i32) >= nunits as i32 {
+                let mut q = p;
+                if units == nunits {
+                    let next = mem.read_u32(p);
+                    mem.write_u32(prevp, next);
+                } else {
+                    let resto = units - nunits;
+                    mem.write_u32(p.wrapping_add(4), resto);
+                    q = p.wrapping_add(resto.wrapping_mul(8));
+                    mem.write_u32(q.wrapping_add(4), nunits);
+                }
+                mem.write_u32(FREEP, prevp);
+                return q.wrapping_add(8);
+            }
+            if p == mem.read_u32(FREEP) {
+                return 0;
+            }
+            prevp = p;
+            p = mem.read_u32(p);
+        }
+        eprintln!("[heap] malloc3: lista livre corrompida");
+        0
+    }
+
+    pub fn free(mem: &mut Memory, ap: u32) {
+        if ap == 0 {
+            return;
+        }
+        let bp = ap.wrapping_sub(8);
+        let mut p = mem.read_u32(FREEP);
+        let mut achou = false;
+        for _ in 0..100_000 {
+            let next = mem.read_u32(p);
+            if p < bp && bp < next {
+                achou = true;
+                break;
+            }
+            if p >= next && (p < bp || bp < next) {
+                achou = true;
+                break;
+            }
+            p = next;
+        }
+        if !achou {
+            eprintln!("[heap] free3(0x{:08X}): lista livre corrompida", ap);
+            return;
+        }
+        // Copias de depuracao que o free3 original grava (0x800A30F8..).
+        let bsize = mem.read_u32(bp.wrapping_add(4));
+        let pnext = mem.read_u32(p);
+        mem.write_u32(0x800A_30F8, bp);
+        mem.write_u32(0x800A_3100, bsize);
+        { let v = mem.read_u32(bp); mem.write_u32(0x800A_30FC, v); }
+        mem.write_u32(0x800A_3108, p);
+        { let v = mem.read_u32(p.wrapping_add(4)); mem.write_u32(0x800A_3110, v); }
+        mem.write_u32(0x800A_310C, pnext);
+        { let v = mem.read_u32(FREEP); mem.write_u32(0x800A_3104, v); }
+        let fim_b = bp.wrapping_add(bsize.wrapping_mul(8));
+        let nsize = if fim_b == pnext { mem.read_u32(pnext.wrapping_add(4)) } else { 0 };
+        if fim_b == pnext && nsize != 0 {
+            mem.write_u32(bp.wrapping_add(4), bsize.wrapping_add(nsize));
+            { let v = mem.read_u32(pnext); mem.write_u32(bp, v); }
+        } else {
+            mem.write_u32(bp, pnext);
+        }
+        let psize = mem.read_u32(p.wrapping_add(4));
+        if p.wrapping_add(psize.wrapping_mul(8)) == bp {
+            { let v = psize.wrapping_add(mem.read_u32(bp.wrapping_add(4))); mem.write_u32(p.wrapping_add(4), v); }
+            { let v = mem.read_u32(bp); mem.write_u32(p, v); }
+        } else {
+            mem.write_u32(p, bp);
+        }
+        mem.write_u32(FREEP, p);
+    }
+
+    /// 0x8002DEC4: malloc3 + contabilidade do pool.
+    fn pool_malloc(mem: &mut Memory, n: u32) -> u32 {
+        let p = malloc(mem, n);
+        if p != 0 {
+            let c = mem.read_u32(POOL + 0xC);
+            mem.write_u32(POOL + 0xC, c.wrapping_add(1));
+            let units = mem.read_u32(p.wrapping_sub(4));
+            let u = mem.read_u32(POOL + 8);
+            mem.write_u32(POOL + 8, units.wrapping_sub(1).wrapping_mul(8).wrapping_add(u));
+        }
+        p
+    }
+
+    /// 0x8002DF30 PoolAlloc: so' testa se cabe (malloc3+free3) e entrega o
+    /// fundo do heap (base+0xC), que o malloc3 so' usa por ultimo.
+    pub fn pool_alloc(mem: &mut Memory, gp: u32, n: u32) -> u32 {
+        let s = (n + 7) & !7;
+        if mem.read_u32(gp.wrapping_add(0xA8)) != 0 {
+            return 0;
+        }
+        let t = pool_malloc(mem, s + 0x40);
+        if t == 0 {
+            return 0;
+        }
+        pool_free(mem, gp, t);
+        let base = mem.read_u32(POOL);
+        let r = base.wrapping_add(0xC);
+        mem.write_u32(gp.wrapping_add(0xA8), r);
+        mem.write_u32(base.wrapping_add(8), s / 8 + 1);
+        let c = mem.read_u32(POOL + 0xC);
+        mem.write_u32(POOL + 0xC, c.wrapping_add(1));
+        let u = mem.read_u32(POOL + 8);
+        mem.write_u32(POOL + 8, s.wrapping_add(u));
+        r
+    }
+
+    /// 0x8002DFE4 PoolFree.
+    pub fn pool_free(mem: &mut Memory, gp: u32, p: u32) {
+        let c = mem.read_u32(POOL + 0xC);
+        if c == 0 {
+            return;
+        }
+        let units = mem.read_u32(p.wrapping_sub(4));
+        let u = mem.read_u32(POOL + 8);
+        mem.write_u32(POOL + 8, u.wrapping_sub(units.wrapping_sub(1).wrapping_mul(8)));
+        if p == mem.read_u32(gp.wrapping_add(0xA8)) {
+            mem.write_u32(gp.wrapping_add(0xA8), 0);
+        } else {
+            free(mem, p);
+        }
+        let c = mem.read_u32(POOL + 0xC);
+        mem.write_u32(POOL + 0xC, c.wrapping_sub(1));
+    }
+}
+
+#[cfg(test)]
+mod heap3_tests {
+    use super::heap3;
+    use crate::memory::Memory;
+
+    #[test]
+    fn heap3_fiel_ao_malloc3_do_jogo() {
+        let mut m = Memory::new();
+        let base = 0x8013_F450;
+        heap3::init(&mut m, base, 0xB_8BB0);
+        assert!(heap3::ativo(&mut m));
+        // Mesmos enderecos que o malloc3 original deu no tabuleiro:
+        // corta do FIM do bloco livre (heap de cima para baixo).
+        let a = heap3::malloc(&mut m, 0x90);
+        let b = heap3::malloc(&mut m, 0x1000);
+        let c = heap3::malloc(&mut m, 0x7028);
+        assert_eq!((a, b, c), (0x801F_7F68, 0x801F_6F60, 0x801E_FF30));
+        // free3 junta com os vizinhos: depois de liberar tudo, um bloco do
+        // tamanho do heap inteiro volta a caber.
+        heap3::free(&mut m, b);
+        heap3::free(&mut m, a);
+        heap3::free(&mut m, c);
+        let g = heap3::malloc(&mut m, 0xB_8000);
+        assert_ne!(g, 0);
+        heap3::free(&mut m, g);
+        // PoolAlloc entrega o fundo do heap (base+0xC) e so' um por vez.
+        m.write_u32(0x800A_2918, base);
+        let gp = 0x8007_0000;
+        let p = heap3::pool_alloc(&mut m, gp, 0x7800);
+        assert_eq!(p, base + 0xC);
+        assert_eq!(heap3::pool_alloc(&mut m, gp, 0x800), 0);
+        heap3::pool_free(&mut m, gp, p);
+        assert_eq!(heap3::pool_alloc(&mut m, gp, 0x800), base + 0xC);
     }
 }
