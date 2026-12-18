@@ -1489,6 +1489,7 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
         }
         while dump_next < dump_frames.len() && hle.vsync >= dump_frames[dump_next] {
             let n = dump_frames[dump_next];
+            let _ = std::fs::write(format!("analysis/runtime_dumps/frame_{}_spuram.bin", n), &mem.spu.ram);
             let path = format!("analysis/runtime_dumps/frame_{}.bmp", n);
             let _ = mem.gpu.save_bmp(&path);
             let _ = mem.gpu.save_vram_bmp(&format!(

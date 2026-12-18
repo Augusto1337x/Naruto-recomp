@@ -260,14 +260,15 @@ impl Spu {
                 if std::env::var("LOG_KON").is_ok() {
                     let b = Self::voice_start(v);
                     eprintln!(
-                        "[kon] f={} v={} start=0x{:05X} pitch=0x{:04X} vol=0x{:04X}/0x{:04X} a1=0x{:04X}",
+                        "[kon] f={} v={} start=0x{:05X} pitch=0x{:04X} vol=0x{:04X}/0x{:04X} a1=0x{:04X} a2=0x{:04X}",
                         (self.samples_total / 735) as u32,
                         v,
                         self.addr[v],
                         self.regs[b + 2],
                         self.regs[b],
                         self.regs[b + 1],
-                        self.regs[b + 4]
+                        self.regs[b + 4],
+                        self.regs[b + 5]
                     );
                 }
             }
@@ -295,6 +296,11 @@ impl Spu {
         for v in 0..VOICES {
             if mask & (1 << v) != 0 && self.phase[v] != PHASE_OFF {
                 self.phase[v] = PHASE_RELEASE;
+                // O release comeca no proximo passo. Sem zerar, ele herdava a
+                // espera do sustain (shift 28 = 1 passo a cada ~3 s) e a nota
+                // ficava soando segundos depois do key-off: notas empilhadas,
+                // "uma faixa da musica duplicada".
+                self.adsr_wait[v] = 0;
                 self.off_frame[v] = (self.samples_total / 735) as u32;
                 if std::env::var("LOG_KON").is_ok() {
                     eprintln!(
@@ -403,6 +409,7 @@ impl Spu {
             if flags & 0x02 == 0 {
                 self.env[v] = 0;
                 self.phase[v] = PHASE_RELEASE;
+                self.adsr_wait[v] = 0;
             }
         }
     }
@@ -464,7 +471,7 @@ impl Spu {
                     self.phase[v] = PHASE_OFF;
                     self.keyed[v] = false;
                     self.regs[Self::voice_start(v) + 6] = 0; // ENVX = 0: voz livre
-                    if std::env::var("LOG_NOTE").is_ok() && self.note_logs < 200 {
+                    if std::env::var("LOG_NOTE").is_ok() && self.note_logs < 100000 {
                         self.note_logs += 1;
                         let f = (self.samples_total / 735) as u32;
                         let on = self.on_frame[v];
@@ -592,6 +599,20 @@ impl Spu {
 
     /// Gera `frames` amostras estéreo entrelaçadas (L,R) a 44100 Hz.
     pub fn mix(&mut self, frames: usize) {
+        if std::env::var_os("LOG_VOICES").is_some()
+            && self.samples_total / 22050 != (self.samples_total + frames as u64) / 22050
+        {
+            let mut v_s = Vec::new();
+            for v in 0..VOICES {
+                if self.keyed[v] && self.phase[v] != PHASE_OFF {
+                    let b = Self::voice_start(v);
+                    v_s.push(format!("v{}:{}:{:04X}:st{:05X}:p{:04X}:on{}", v,
+                        ["off","A","D","S","R"][self.phase[v] as usize], self.env[v],
+                        (self.regs[b + 3] as u32) * 8, self.regs[b + 2], self.on_frame[v]));
+                }
+            }
+            eprintln!("[voices] f={} {}", (self.samples_total / 735) as u32, v_s.join(" "));
+        }
         self.samples_total += frames as u64;
         self.main_gain[0] = vol_gain(self.regs[0xC0], self.main_gain[0]);
         self.main_gain[1] = vol_gain(self.regs[0xC1], self.main_gain[1]);
@@ -823,6 +844,16 @@ impl Spu {
             }
             _ => {}
         }
+        if std::env::var_os("LOG_SPU_VREG").is_some() && reg < 0x180 {
+            let v = (reg / 0x10) as usize;
+            let r = reg % 0x10;
+            let val16 = self.regs[idx];
+            if r == 0xE {
+                eprintln!("[vreg] f={} v={} REPEAT <- 0x{:05X} (voz tocando={})", (self.samples_total / 735) as u32, v, (val16 as u32) * 8, self.keyed[v]);
+            } else if (r == 0 || r == 2) && val16 & 0x8000 != 0 {
+                eprintln!("[vreg] f={} v={} VOL{} SWEEP <- 0x{:04X}", (self.samples_total / 735) as u32, v, if r == 0 { "L" } else { "R" }, val16);
+            }
+        }
         // Escrita no endereco de repeticao (voz+0xE) vale imediatamente.
         if reg < 0x180 && reg % 0x10 == 0xE {
             let v = (reg / 0x10) as usize;
@@ -936,5 +967,38 @@ mod reverb_tests {
         assert!(early > 0, "reverb nao respondeu ao impulso");
         assert!(late * 100 < early, "cauda nao decaiu: early={} late={}", early, late);
         assert!(out.iter().all(|v| v.abs() < 32767), "saturou");
+    }
+}
+
+#[cfg(test)]
+mod adsr_tests {
+    use super::*;
+
+    /// Instrumento do menu (a1=0x8CEE, a2=0xDCEB: sustain com shift 28, release
+    /// exponencial shift 11). Depois do key-off o release tem de comecar ja':
+    /// antes herdava a espera do sustain (~3 s) e a nota ficava soando.
+    #[test]
+    fn adsr_release_comeca_logo_apos_keyoff() {
+        let mut spu = Spu::new();
+        // amostra em loop simples: 1 bloco com loop start + end + repeat
+        spu.ram[0x1000] = 0x00;
+        spu.ram[0x1001] = 0x07;
+        for i in 2..16 {
+            spu.ram[0x1000 + i] = 0x77;
+        }
+        let v = 0usize;
+        let base = SPU_BASE + (v as u32) * 0x10;
+        spu.write(base, 0x3FFF, 2); // vol L
+        spu.write(base + 2, 0x3FFF, 2); // vol R
+        spu.write(base + 4, 0x1000, 2); // pitch
+        spu.write(base + 6, 0x1000 / 8, 2); // start
+        spu.write(base + 8, 0x8CEE, 2); // ADSR1
+        spu.write(base + 0xA, 0xDCEB, 2); // ADSR2
+        spu.write(SPU_BASE + 0x188, 1, 2); // key on
+        spu.mix(44100); // 1 s: chega no sustain
+        assert!(spu.env[v] > 0x7000, "sustain deveria estar alto: {:04X}", spu.env[v]);
+        spu.write(SPU_BASE + 0x18C, 1, 2); // key off
+        spu.mix(22050); // 0,5 s de release
+        assert!(spu.env[v] < 0x0800, "release nao caiu: {:04X}", spu.env[v]);
     }
 }
