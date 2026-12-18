@@ -864,6 +864,15 @@ pub struct Hle {
     pub disc_path: String,
     fds: Vec<Option<FileHandle>>,
     pub next_event: i32,
+    /// Memory cards (arquivos .mcd): fora do save state, como um cartao real.
+    #[serde(skip)]
+    pub cartoes: crate::memcard::Slots,
+    /// Eventos do cartao abertos pelo jogo: (handle, classe, spec).
+    #[serde(skip)]
+    pub eventos_cartao: Vec<(u32, u32, u32)>,
+    /// Handles de eventos do cartao ja' disparados e ainda nao testados.
+    #[serde(skip)]
+    pub eventos_pendentes: Vec<u32>,
     pub heap_start: u32,
     pub heap_size: u32,
     pub heap_ptr: u32,
@@ -1002,6 +1011,9 @@ impl Hle {
             disc_path,
             fds: vec![None, None, None],
             next_event: 1,
+            cartoes: Default::default(),
+            eventos_cartao: Vec::new(),
+            eventos_pendentes: Vec::new(),
             heap_start: 0,
             heap_size: 0,
             heap_ptr: 0,
@@ -1251,6 +1263,146 @@ impl Hle {
         }
     }
 
+    /// Dispara `spec` nos eventos do cartao (SwCARD e HwCARD). Uma operacao
+    /// nova apaga o resultado antigo que o jogo nao chegou a testar.
+    pub fn sinalizar_cartao(&mut self, spec: u32) {
+        self.eventos_pendentes.clear();
+        for &(h, _, s) in &self.eventos_cartao {
+            if s == spec {
+                self.eventos_pendentes.push(h);
+            }
+        }
+        if std::env::var("LOG_MEMCARD").is_ok() {
+            eprintln!("[memcard] evento 0x{:X} (vsync={})", spec, self.vsync);
+        }
+    }
+
+    /// open("bu00:NOME", flags). Bit 0x200 = criar, flags>>16 = blocos.
+    fn cartao_open(&mut self, path: &str, flags: u32) -> u32 {
+        let Some((slot, nome)) = crate::memcard::caminho_cartao(path) else {
+            return 0xFFFF_FFFF;
+        };
+        let log = std::env::var("LOG_MEMCARD").is_ok();
+        let Some(c) = self.cartoes.cartao(slot) else {
+            self.sinalizar_cartao(EV_TIMEOUT);
+            return 0xFFFF_FFFF;
+        };
+        let bloco = if flags & 0x200 != 0 {
+            let n = ((flags >> 16) as usize).max(1);
+            let b = c.criar(&nome, n);
+            if b.is_some() {
+                c.salvar();
+            }
+            b
+        } else {
+            c.achar(&nome)
+        };
+        let Some(b) = bloco else {
+            if log {
+                eprintln!("[memcard] open({}, 0x{:X}) -> falhou", path, flags);
+            }
+            self.sinalizar_cartao(EV_ERROR);
+            return 0xFFFF_FFFF;
+        };
+        let a = c.abrir_arquivo(slot, b);
+        let i = match self.cartoes.abertos.iter().position(|x| x.is_none()) {
+            Some(i) => i,
+            None => {
+                self.cartoes.abertos.push(None);
+                self.cartoes.abertos.len() - 1
+            }
+        };
+        self.cartoes.abertos[i] = Some(a);
+        if log {
+            eprintln!("[memcard] open({}, 0x{:X}) -> fd {}", path, flags, FD_CARTAO + i as u32);
+        }
+        self.sinalizar_cartao(EV_IOE);
+        FD_CARTAO + i as u32
+    }
+
+    fn cartao_lseek(&mut self, fd: u32, off: u32, whence: u32) -> u32 {
+        let i = (fd - FD_CARTAO) as usize;
+        let Some(Some(a)) = self.cartoes.abertos.get_mut(i) else {
+            return 0xFFFF_FFFF;
+        };
+        let novo = match whence {
+            1 => a.pos as i64 + off as i32 as i64,
+            _ => off as i32 as i64,
+        };
+        a.pos = novo.clamp(0, a.tamanho as i64) as usize;
+        a.pos as u32
+    }
+
+    fn cartao_rw(&mut self, fd: u32, buf: u32, len: u32, mem: &mut Memory, escrever: bool) -> u32 {
+        let i = (fd - FD_CARTAO) as usize;
+        let Some(Some(a)) = self.cartoes.abertos.get_mut(i) else {
+            return 0xFFFF_FFFF;
+        };
+        let slot = a.slot;
+        let Some(c) = self.cartoes.cartoes[slot].as_mut() else {
+            return 0xFFFF_FFFF;
+        };
+        let n = if escrever {
+            let dados: Vec<u8> = (0..len).map(|k| mem.read_u8(buf.wrapping_add(k))).collect();
+            let n = c.escrever(a, &dados);
+            c.salvar();
+            n
+        } else {
+            let d = c.ler(a, len as usize);
+            for (k, b) in d.iter().enumerate() {
+                mem.write_u8(buf.wrapping_add(k as u32), *b);
+            }
+            d.len()
+        };
+        if std::env::var("LOG_MEMCARD").is_ok() {
+            eprintln!(
+                "[memcard] {}(fd {}, 0x{:08X}, {}) -> {}",
+                if escrever { "write" } else { "read" },
+                fd, buf, len, n
+            );
+        }
+        self.sinalizar_cartao(EV_IOE);
+        n as u32
+    }
+
+    /// Preenche a DIRENTRY da BIOS: nome[20], attr, size, next, head, system[4].
+    fn cartao_direntry(&mut self, dst: u32, mem: &mut Memory) -> u32 {
+        let (slot, ref lista, idx) = self.cartoes.busca;
+        let Some(&b) = lista.get(idx) else { return 0 };
+        self.cartoes.busca.2 += 1;
+        let Some(c) = self.cartoes.cartoes[slot].as_ref() else { return 0 };
+        let (nome, tam) = c.info(b);
+        for k in 0..20u32 {
+            let ch = nome.as_bytes().get(k as usize).copied().unwrap_or(0);
+            mem.write_u8(dst + k, ch);
+        }
+        mem.write_u32(dst + 0x14, 0x50);
+        mem.write_u32(dst + 0x18, tam as u32);
+        mem.write_u32(dst + 0x1C, 0);
+        mem.write_u32(dst + 0x20, b as u32);
+        mem.write_u32(dst + 0x24, 0);
+        dst
+    }
+
+    fn cartao_firstfile(&mut self, path: &str, dst: u32, mem: &mut Memory) -> u32 {
+        let Some((slot, padrao)) = crate::memcard::caminho_cartao(path) else {
+            return 0;
+        };
+        let lista = match self.cartoes.cartao(slot) {
+            Some(c) => c.listar(if padrao.is_empty() { "*" } else { &padrao }),
+            None => Vec::new(),
+        };
+        if std::env::var("LOG_MEMCARD").is_ok() {
+            eprintln!("[memcard] firstfile({}) -> {} arquivo(s)", path, lista.len());
+        }
+        self.cartoes.busca = (slot, lista, 0);
+        self.cartao_direntry(dst, mem)
+    }
+
+    fn cartao_nextfile(&mut self, dst: u32, mem: &mut Memory) -> u32 {
+        self.cartao_direntry(dst, mem)
+    }
+
     fn close(&mut self, fd: u32) -> u32 {
         let idx = fd as usize;
         if idx >= 3 && idx < self.fds.len() + 3 {
@@ -1261,6 +1413,14 @@ impl Hle {
         }
     }
 }
+
+const CLASSE_SWCARD: u32 = 0xF400_0001;
+const CLASSE_HWCARD: u32 = 0xF000_0011;
+const EV_IOE: u32 = 0x0004;
+const EV_ERROR: u32 = 0x8000;
+const EV_TIMEOUT: u32 = 0x0100;
+/// fds do cartao ficam longe dos fds de arquivo do CD (3, 4, ...).
+const FD_CARTAO: u32 = 0x40;
 
 pub fn handle_bios(vec: u8, func: u8, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut Hle) {
     let a0 = cpu.read_reg(4);
@@ -1275,6 +1435,33 @@ pub fn handle_bios(vec: u8, func: u8, cpu: &mut CpuContext, mem: &mut Memory, hl
         );
     }
 
+    let log_bios = std::env::var("LOG_BIOS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .map_or(false, |from| hle.vsync >= from);
+    if log_bios {
+        eprintln!(
+            "[bios] vs={} {} a0=0x{:08X} a1=0x{:08X} a2=0x{:08X} a3=0x{:08X} ra=0x{:08X}",
+            hle.vsync, name, a0, a1, a2, cpu.read_reg(7), cpu.read_reg(31)
+        );
+    }
+    bios_dispatch(vec, func, &name, a0, a1, a2, cpu, mem, hle);
+    if log_bios {
+        eprintln!("[bios]   -> 0x{:08X}", cpu.read_reg(2));
+    }
+}
+
+fn bios_dispatch(
+    vec: u8,
+    func: u8,
+    name: &str,
+    a0: u32,
+    a1: u32,
+    a2: u32,
+    cpu: &mut CpuContext,
+    mem: &mut Memory,
+    hle: &mut Hle,
+) {
     match (vec, func) {
         (0xA0, 0x39) => {
             if std::env::var("LOG_HEAP").is_ok() {
@@ -1300,17 +1487,105 @@ pub fn handle_bios(vec: u8, func: u8, cpu: &mut CpuContext, mem: &mut Memory, hl
             }
             cpu.write_reg(2, 0);
         }
-        (0xA0, 0xAB) | (0xA0, 0xAC) => cpu.write_reg(2, 0),
+        // _card_info / _card_load (porta 0x00 = slot 1, 0x10 = slot 2): o
+        // resultado vem por evento: IOE (0x4) = cartao ok, TIMEOUT (0x100) =
+        // sem cartao. Antes devolvia 0 e o jogo dizia "sem memory card".
+        (0xA0, 0xAB) | (0xA0, 0xAC) => {
+            let slot = crate::memcard::Slots::slot_da_porta(a0);
+            let ok = hle.cartoes.cartao(slot).is_some();
+            hle.sinalizar_cartao(if ok { EV_IOE } else { EV_TIMEOUT });
+            cpu.write_reg(2, 1);
+        }
         (0xB0, 0x08) => {
             let id = hle.next_event;
             hle.next_event += 1;
+            if a0 == CLASSE_SWCARD || a0 == CLASSE_HWCARD {
+                hle.eventos_cartao.push((id as u32, a0, a1));
+            }
             cpu.write_reg(2, id as u32);
         }
-        (0xB0, 0x09) => cpu.write_reg(2, 0),
-        (0xB0, 0x0B) => cpu.write_reg(2, 1), // TestEvent: pronto
+        (0xB0, 0x09) => {
+            hle.eventos_cartao.retain(|e| e.0 != a0);
+            hle.eventos_pendentes.retain(|&h| h != a0);
+            cpu.write_reg(2, 1);
+        }
+        // TestEvent / WaitEvent: eventos do cartao so' "disparam" depois de
+        // uma operacao; os demais continuam sempre prontos (como antes).
+        (0xB0, 0x0B) | (0xB0, 0x0A) => {
+            if hle.eventos_cartao.iter().any(|e| e.0 == a0) {
+                let tinha = hle.eventos_pendentes.contains(&a0);
+                hle.eventos_pendentes.retain(|&h| h != a0);
+                cpu.write_reg(2, tinha as u32);
+            } else if func == 0x0B {
+                cpu.write_reg(2, 1);
+            } else {
+                cpu.write_reg(2, a0);
+            }
+        }
         (0xB0, 0x0C) => cpu.write_reg(2, 1), // EnableEvent
-        (0xB0, 0x0A) => cpu.write_reg(2, a0), // WaitEvent: simula evento entregue
         (0xB0, 0x07) => cpu.write_reg(2, 0), // DeliverEvent
+        (0xB0, 0x32) if crate::memcard::caminho_cartao(&mem.read_cstring(a0, 64)).is_some() => {
+            let path = mem.read_cstring(a0, 64);
+            let r = hle.cartao_open(&path, a1);
+            cpu.write_reg(2, r);
+        }
+        (0xB0, 0x33) if a0 >= FD_CARTAO => {
+            let r = hle.cartao_lseek(a0, a1, a2);
+            cpu.write_reg(2, r);
+        }
+        (0xB0, 0x34) if a0 >= FD_CARTAO => {
+            let r = hle.cartao_rw(a0, a1, a2, mem, false);
+            cpu.write_reg(2, r);
+        }
+        (0xB0, 0x35) if a0 >= FD_CARTAO => {
+            let r = hle.cartao_rw(a0, a1, a2, mem, true);
+            cpu.write_reg(2, r);
+        }
+        (0xB0, 0x36) if a0 >= FD_CARTAO => {
+            let i = (a0 - FD_CARTAO) as usize;
+            let ok = hle.cartoes.abertos.get_mut(i).map(|x| x.take().is_some()).unwrap_or(false);
+            cpu.write_reg(2, if ok { a0 } else { 0xFFFF_FFFF });
+        }
+        (0xB0, 0x42) => {
+            let path = mem.read_cstring(a0, 64);
+            let r = hle.cartao_firstfile(&path, a1, mem);
+            cpu.write_reg(2, r);
+        }
+        (0xB0, 0x43) => {
+            let r = hle.cartao_nextfile(a0, mem);
+            cpu.write_reg(2, r);
+        }
+        // _card_read(porta, setor, buf) / _card_write(porta, setor, buf):
+        // 128 bytes por setor (frame), resultado por evento.
+        (0xB0, 0x4F) | (0xB0, 0x4E) => {
+            let slot = crate::memcard::Slots::slot_da_porta(a0);
+            let escrever = func == 0x4E;
+            let ok = match hle.cartoes.cartao(slot) {
+                Some(c) => {
+                    if escrever {
+                        let mut f = [0u8; 128];
+                        for (i, b) in f.iter_mut().enumerate() {
+                            *b = mem.read_u8(a2.wrapping_add(i as u32));
+                        }
+                        let ok = c.gravar_frame(a1, &f);
+                        if ok {
+                            c.salvar();
+                        }
+                        ok
+                    } else if let Some(f) = c.ler_frame(a1).map(|f| f.to_vec()) {
+                        for (i, b) in f.iter().enumerate() {
+                            mem.write_u8(a2.wrapping_add(i as u32), *b);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            };
+            hle.sinalizar_cartao(if ok { EV_IOE } else { EV_TIMEOUT });
+            cpu.write_reg(2, 1);
+        }
         (0xB0, 0x32) => {
             let path = mem.read_cstring(a0, 256);
             let fd = hle.open(&path);
@@ -1332,15 +1607,16 @@ pub fn handle_bios(vec: u8, func: u8, cpu: &mut CpuContext, mem: &mut Memory, hl
             let r = hle.close(a0);
             cpu.write_reg(2, r);
         }
-        (0xB0, 0x42) | (0xB0, 0x43) => cpu.write_reg(2, 0),
         (0xB0, 0x5B) | (0xC0, 0x0A) => cpu.write_reg(2, 0),
         (0xB0, 0x17) | (0xB0, 0x18) | (0xB0, 0x19) => cpu.write_reg(2, 0),
         (0xC0, 0x02) | (0xC0, 0x03) => cpu.write_reg(2, 0),
         (0xB0, 0x12) | (0xB0, 0x13) | (0xB0, 0x15) => cpu.write_reg(2, 1),
-        (0xB0, 0x4A) | (0xB0, 0x4B) | (0xB0, 0x4C) => cpu.write_reg(2, 0),
-        (0xB0, 0x4E) | (0xB0, 0x4F) | (0xB0, 0x50) | (0xB0, 0x5C) | (0xB0, 0x5D) => {
-            cpu.write_reg(2, 0)
+        (0xB0, 0x4A) | (0xB0, 0x4B) | (0xB0, 0x4C) => {
+            hle.cartoes.garantir();
+            cpu.write_reg(2, 1)
         }
+        (0xB0, 0x50) => cpu.write_reg(2, 0), // _new_card
+        (0xB0, 0x5C) | (0xB0, 0x5D) => cpu.write_reg(2, 1), // _card_status / _card_wait: pronto
         _ => {
             if hle.verbose {
                 eprintln!("[bios] desconhecido {} -> 0", name);

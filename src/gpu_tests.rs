@@ -423,3 +423,21 @@ fn gpu_poligono_respeita_area_de_desenho_e_offset() {
     assert_eq!(px(&g, 100, 50), 0x001F);
     assert_eq!(px(&g, 0, 0), 0);
 }
+
+/// GPUREAD (0x1F801810) devolve os pixels pedidos pelo GP0 C0, 2 por palavra.
+/// O tabuleiro le as paletas das casinhas assim (StoreImage pela CPU); antes a
+/// porta devolvia 0 e as casinhas do jogador da vez ficavam transparentes.
+#[test]
+fn gpu_gpuread_devolve_pixels_do_store_image() {
+    let mut g = Gpu::new();
+    for i in 0..16u32 {
+        set(&mut g, 48 + i, 245, 0x8000 | (i as u16) * 0x0421);
+    }
+    gp0(&mut g, &[0xC000_0000, xy(48, 245), (1 << 16) | 16]);
+    for i in 0..8u32 {
+        let w = g.read_gpuread();
+        assert_eq!(w & 0xFFFF, (0x8000 | (2 * i) * 0x0421) as u32);
+        assert_eq!(w >> 16, (0x8000 | (2 * i + 1) * 0x0421) as u32);
+    }
+    assert_eq!(g.read_gpuread(), 0, "depois do retangulo nao ha mais pixels");
+}

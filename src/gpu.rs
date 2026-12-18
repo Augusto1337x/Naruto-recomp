@@ -464,6 +464,27 @@ impl Gpu {
 
     /// GPU -> RAM: copia a area marcada por GP0(C0h) da VRAM para a RAM.
     /// Chamado quando a CHCR indica direcao "para a RAM" (bit 0 = 0).
+    /// GPUREAD (0x1F801810): proxima palavra (2 pixels) da leitura de VRAM
+    /// iniciada pelo GP0 C0. A libgpu le pequenos StoreImage assim, pela CPU,
+    /// em vez de DMA (ex.: as paletas que o tabuleiro le para montar a
+    /// animacao de cor das casinhas). Antes a porta devolvia 0.
+    pub fn read_gpuread(&mut self) -> u32 {
+        let (ox, oy) = self.read_origin;
+        let w = self.read_size.0.max(1);
+        let h = self.read_size.1.max(1);
+        let total = (w * h) as u32;
+        let mut word = 0u32;
+        for k in 0..2 {
+            let n = self.read_cursor;
+            if n < total {
+                self.read_cursor += 1;
+                let c = self.vram[Self::idx(ox + (n % w), oy + (n / w))];
+                word |= (c as u32) << (k * 16);
+            }
+        }
+        word
+    }
+
     pub fn read_back(&mut self, ram: &mut [u8], start: u32, words: usize) {
         let (ox, oy) = self.read_origin;
         let w = self.read_size.0.max(1);

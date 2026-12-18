@@ -12,6 +12,7 @@ mod savestate;
 mod gte;
 mod hle;
 mod iso;
+mod memcard;
 mod memory;
 mod spu;
 
@@ -2434,6 +2435,7 @@ async fn window_loop() {
         .unwrap_or(3);
     let mut confirm_menu_vs: u32 = 0;
     let mut confirm_at: Option<u32> = None;
+    let mut controles = Controles::novo();
 
     loop {
         // Save state: F1 salva, F2 carrega (savestates/slot1.state).
@@ -2482,6 +2484,7 @@ async fn window_loop() {
                     pad |= bit;
                 }
             }
+            pad |= controles.ler();
         }
         // AUTO_START: dispara UM START curto no VSync EMULADO.
         // +270 vsync apos entrar no TITLE (~4.5 s a 60 Hz), independente da
@@ -2777,5 +2780,107 @@ mod audio_out_tests {
         // senoide 440 Hz amp 12000/32768 a 48 kHz: passo maximo ~0,021
         assert!(max_jump < 0.03, "degrau {} (estalo)", max_jump);
         assert_eq!(rs.underruns, 0, "fila esvaziou depois do pre-buffer");
+    }
+}
+
+
+/// Controles (Xbox, DualSense, DualShock 4...) via gilrs. Mapeamento pela
+/// POSICAO dos botoes, igual ao controle do PS1: direita = Circulo (confirma
+/// no jogo japones), baixo = X (volta), esquerda = Quadrado, cima = Triangulo.
+/// No Xbox: B = Circulo, A = X, X = Quadrado, Y = Triangulo.
+/// `PAD_A_CONFIRMA=1` troca A/B (A do Xbox passa a confirmar).
+/// D-pad e analogico esquerdo viram o direcional. Varios controles somam.
+struct Controles {
+    gilrs: Option<gilrs::Gilrs>,
+    a_confirma: bool,
+}
+
+impl Controles {
+    fn novo() -> Self {
+        let gilrs = match gilrs::Gilrs::new() {
+            Ok(g) => {
+                for (_, gp) in g.gamepads() {
+                    println!("[controle] conectado: {}", gp.name());
+                }
+                Some(g)
+            }
+            Err(e) => {
+                eprintln!("[controle] sem suporte a controle: {}", e);
+                None
+            }
+        };
+        Controles {
+            gilrs,
+            a_confirma: std::env::var("PAD_A_CONFIRMA").map_or(false, |v| v != "0"),
+        }
+    }
+
+    /// Bits do pad do PS1 (ativo-alto) dos controles conectados.
+    fn ler(&mut self) -> u32 {
+        use gilrs::{Axis, Button, EventType};
+        let Some(g) = self.gilrs.as_mut() else { return 0 };
+        while let Some(ev) = g.next_event() {
+            match ev.event {
+                EventType::Connected => {
+                    println!("[controle] conectado: {}", g.gamepad(ev.id).name());
+                }
+                EventType::Disconnected => println!("[controle] desconectado"),
+                _ => {}
+            }
+        }
+        let (ok, volta) = if self.a_confirma {
+            (Button::South, Button::East)
+        } else {
+            (Button::East, Button::South)
+        };
+        let map: [(Button, u32); 16] = [
+            (Button::DPadUp, 0x1000),
+            (Button::DPadRight, 0x2000),
+            (Button::DPadDown, 0x4000),
+            (Button::DPadLeft, 0x8000),
+            (ok, 0x0020),                    // Circulo
+            (volta, 0x0040),                 // X
+            (Button::North, 0x0010),         // Triangulo
+            (Button::West, 0x0080),          // Quadrado
+            (Button::Start, 0x0800),
+            (Button::Select, 0x0100),
+            (Button::LeftTrigger, 0x0004),   // L1 (LB)
+            (Button::RightTrigger, 0x0008),  // R1 (RB)
+            (Button::LeftTrigger2, 0x0001),  // L2 (LT)
+            (Button::RightTrigger2, 0x0002), // R2 (RT)
+            (Button::LeftThumb, 0x0200),     // L3
+            (Button::RightThumb, 0x0400),    // R3
+        ];
+        let mut pad = 0u32;
+        for (_, gp) in g.gamepads() {
+            for (b, bit) in map {
+                if gp.is_pressed(b) {
+                    pad |= bit;
+                }
+            }
+            // Gatilhos analogicos (alguns drivers so' mandam o eixo).
+            if gp.value(Axis::LeftZ) > 0.5 {
+                pad |= 0x0001;
+            }
+            if gp.value(Axis::RightZ) > 0.5 {
+                pad |= 0x0002;
+            }
+            let x = gp.value(Axis::LeftStickX);
+            let y = gp.value(Axis::LeftStickY);
+            const ZONA: f32 = 0.5;
+            if y > ZONA {
+                pad |= 0x1000;
+            }
+            if y < -ZONA {
+                pad |= 0x4000;
+            }
+            if x > ZONA {
+                pad |= 0x2000;
+            }
+            if x < -ZONA {
+                pad |= 0x8000;
+            }
+        }
+        pad
     }
 }

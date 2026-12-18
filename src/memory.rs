@@ -102,6 +102,10 @@ impl Memory {
         } else {
             (1u32 << (width * 8)) - 1
         };
+        // GPUREAD: pixels da leitura de VRAM (GP0 C0) lidos pela CPU.
+        if phys == 0x1F80_1810 {
+            return self.gpu.read_gpuread() & mask;
+        }
         // GPUSTAT: bits de ready + DMA request (0x400) para os loops de sync.
         if phys == 0x1F80_1814 {
             return 0x1C00_0400;

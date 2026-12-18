@@ -43,3 +43,4 @@ Thumbs.db
 # saidas locais (nao fazem parte do repo)
 Claude outputs/
 savestates/
+/memcards/
