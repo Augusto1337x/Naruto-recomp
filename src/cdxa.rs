@@ -54,7 +54,12 @@ pub struct CdXa {
     pub sectors_read: u64,
     pub xa_decode: u64,
     pub log: u32,
+    pub underflows: u64,
+    hold_frames: usize,
 }
+
+/// Folga do XA antes de comecar a tocar (quadros a 44,1 kHz, ~33 ms).
+const XA_MARGIN_FRAMES: usize = 1470;
 
 impl CdXa {
     pub fn new() -> Self {
@@ -80,6 +85,8 @@ impl CdXa {
             sectors_read: 0,
             xa_decode: 0,
             log: 0,
+            underflows: 0,
+            hold_frames: XA_MARGIN_FRAMES,
         }
     }
 
@@ -182,18 +189,20 @@ impl CdXa {
         st
     }
 
-    /// Avança o drive 1/60 s (sectors/s) e decodifica os setores XA lidos.
-    pub fn tick(&mut self, disc_path: &str) {
+    /// Avança o drive pelo tempo de `frames` amostras a 44100 Hz e decodifica
+    /// os setores XA lidos. Antes avançava fixo 1/60 s por chamada, mas a
+    /// chamada acontece 1x por bloco de mistura (que pode ser maior que 1/60 s):
+    /// o drive ficava para tras, o PCM do XA esvaziava e a voz cortava.
+    pub fn tick(&mut self, disc_path: &str, frames: usize) {
         if !self.reading {
             return;
         }
         if self.file.is_none() {
             self.file = File::open(disc_path).ok();
         }
-        let spf = self.sectors_per_sec() / 60.0;
-        self.pos += spf;
+        self.pos += self.sectors_per_sec() * frames as f64 / OUT_RATE as f64;
         let mut n = 0;
-        while self.pos >= 1.0 && n < 8 {
+        while self.pos >= 1.0 && n < 64 {
             self.pos -= 1.0;
             let lba = self.current_lba;
             if lba < 0 {
@@ -356,6 +365,22 @@ impl CdXa {
 
     /// Soma o áudio XA (se houver) nas amostras do SPU (frame = 2 i16).
     pub fn mix_into(&mut self, out: &mut [i16]) {
+        // Margem de ~33 ms: quando uma fala comeca (ou depois de esvaziar), segura
+        // a saida por 2 blocos enquanto o drive continua lendo. Os setores XA
+        // chegam em rajadas (~107 ms de voz por setor) e so' sao lidos no inicio
+        // de cada bloco de mistura; sem folga o PCM zerava logo antes do proximo
+        // setor e a voz picotava.
+        if self.pcm.is_empty() {
+            self.hold_frames = XA_MARGIN_FRAMES;
+            return;
+        }
+        if self.hold_frames > 0 {
+            self.hold_frames = self.hold_frames.saturating_sub(out.len() / 2);
+            if self.reading {
+                return;
+            }
+        }
+        let had = !self.pcm.is_empty();
         let mut i = 0;
         while i + 1 < out.len() {
             if let (Some(l), Some(r)) = (self.pcm.pop_front(), self.pcm.pop_front()) {
@@ -365,6 +390,15 @@ impl CdXa {
                 break;
             }
             i += 2;
+        }
+        // Diagnostico: o PCM acabou no meio do bloco com o drive ainda lendo
+        // = buraco audivel na voz.
+        if had && i + 1 < out.len() && self.reading && self.cur_set {
+            self.underflows += 1;
+            if std::env::var_os("LOG_XA").is_some() {
+                eprintln!("[xa] esvaziou no meio do bloco ({} de {} amostras) lba={} total={}",
+                    i, out.len(), self.current_lba, self.underflows);
+            }
         }
     }
 }

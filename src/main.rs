@@ -130,6 +130,7 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
     // --- modo janela: framebuffer compartilhado + pad do teclado ---
     let mut fb_buf = vec![0u8; 640 * 480 * 4];
     let mut last_vsync = hle.vsync;
+    let mut vb_steps_left: u32 = 0;
     let log_keys = std::env::var("LOG_KEYS").is_ok();
     let mut last_keys = [0u32; 4];
     let has_window = shared.is_some();
@@ -167,6 +168,10 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
         * 2;
     let mut wav_samples: usize = 0;
     let log_disp = std::env::var("LOG_DISP").is_ok();
+    let log_flicker = std::env::var("LOG_FLICKER").is_ok();
+    let mut flick_hist: Vec<(u32, f64, (u32, u32, u32, u32))> = Vec::new();
+    let mut flick_fbs: Vec<Vec<u8>> = Vec::new();
+    let mut flick_saved = 0u32;
     let dump_state3 = std::env::var("DUMP_STATE3").is_ok();
     let log_heap = std::env::var("LOG_HEAP").is_ok();
     let log_area = std::env::var("LOG_DRAWAREA").is_ok();
@@ -1513,6 +1518,9 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
         // --- modo janela: publica o framebuffer e le o pad do teclado ---
         if let Some(sh) = &shared {
             if hle.vsync != last_vsync {
+                // VSync(2) avanca 2 vblanks de uma vez: o pacing precisa esperar
+                // o tempo de todos eles (30 fps no Story Mode).
+                let vb_elapsed = hle.vsync.wrapping_sub(last_vsync).clamp(1, 8);
                 last_vsync = hle.vsync;
                 mem.gpu.cur_vsync = hle.vsync;
                 // LOG_VBHIST=1: histograma de chamadas de callback por frame.
@@ -1581,7 +1589,15 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 // Limita cada frame do jogo a ~60 Hz. Sem isso o jogo chama
                 // VSync(0) em loop e roda em 2x+. NO_PACE=1 desliga o limite
                 // (diagnostico: rodar o mais rapido possivel).
-                if std::env::var("NO_PACE").is_err() {
+                // O sleep agora e' feito por vblank no laco abaixo.
+                vb_steps_left = vb_elapsed;
+            }
+            // Um passo por vblank: espera 16,67 ms, mistura o audio ate' ali e,
+            // nos vblanks intermediarios de um VSync(n), roda os callbacks de
+            // VBlank daquele instante (como a IRQ real, com o jogo bloqueado no
+            // VSync). O ultimo vblank ja' foi enfileirado pelo HLE.
+            loop {
+                if vb_steps_left > 0 && std::env::var("NO_PACE").is_err() {
                     next_tick += std::time::Duration::from_nanos(16_666_667);
                     let now_t = std::time::Instant::now();
                     if next_tick > now_t {
@@ -1592,7 +1608,6 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                         next_tick = now_t;
                     }
                 }
-            }
             // Audio por relogio real (~60 Hz), independente de quantas vezes o
             // jogo chama VSync(0) (em loops de espera ele chama muitas vezes e
             // enchia a fila de audio, tocando tudo errado).
@@ -1603,7 +1618,7 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                 let frames = (audio_acc as usize).min(7350);
                 audio_acc -= frames as f64;
                 // CD-XA: avança o drive e decodifica os setores XA do disco.
-                mem.cdxa.tick(&hle.disc_path);
+                mem.cdxa.tick(&hle.disc_path, frames);
                 mem.spu.mix(frames);
                 let mut samples = mem.spu.take_output();
                 if wav_samples < wav_limit {
@@ -1734,20 +1749,66 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                         println!("[dump] board vsync={} -> {}", hle.vsync, p);
                     }
                 }
-                let dw = dw.max(1);
-                let dh = dh.max(1);
+                let _ = (dx, dy);
+                // Usa a foto tirada no VSync (Gpu::snapshot_display), nao a VRAM
+                // ao vivo: o jogo ja' pode estar redesenhando o buffer exibido.
+                let (pw, ph) = mem.gpu.present_wh;
+                let (dw, dh) = if pw > 0 { (pw, ph) } else { (dw.max(1), dh.max(1)) };
+                let have_present = pw > 0 && mem.gpu.present.len() >= (pw * ph) as usize;
                 for y in 0..480usize {
-                    let sy = dy + (y as u32 * dh / 480).min(dh - 1);
-                    let row = ((sy & 0x1FF) as usize) * 1024;
+                    let sy = (y as u32 * dh / 480).min(dh - 1);
                     let orow = y * 640 * 4;
                     for x in 0..640usize {
-                        let sx = dx + (x as u32 * dw / 640).min(dw - 1);
-                        let c = lut[mem.gpu.vram[row + ((sx & 0x3FF) as usize)] as usize];
+                        let sx = (x as u32 * dw / 640).min(dw - 1);
+                        let px = if have_present {
+                            mem.gpu.present[(sy * dw + sx) as usize]
+                        } else {
+                            let (ldx, ldy, _, _) = mem.gpu.display_latched;
+                            mem.gpu.vram[(((ldy + sy) & 0x1FF) as usize) * 1024 + (((ldx + sx) & 0x3FF) as usize)]
+                        };
+                        let c = lut[px as usize];
                         let o = orow + x * 4;
                         fb_buf[o] = c[0];
                         fb_buf[o + 1] = c[1];
                         fb_buf[o + 2] = c[2];
                         fb_buf[o + 3] = 255;
+                    }
+                }
+                // LOG_FLICKER=1: aponta quadros publicados cujo brilho medio muda
+                // muito e volta logo depois (piscada de 1 quadro).
+                if log_flicker {
+                    let mut sum: u64 = 0;
+                    for px in fb_buf.chunks_exact(16) {
+                        sum += px[0] as u64 + px[1] as u64 + px[2] as u64;
+                    }
+                    let mean = sum as f64 / (640.0 * 480.0 / 4.0 * 3.0);
+                    flick_hist.push((hle.vsync, mean, mem.gpu.display_latched));
+                    flick_fbs.push(fb_buf.clone());
+                    if flick_hist.len() > 3 {
+                        flick_hist.remove(0);
+                        flick_fbs.remove(0);
+                    }
+                    if flick_hist.len() == 3 {
+                        let (va, a, _) = flick_hist[0];
+                        let (vb, b, db) = flick_hist[1];
+                        let (_, c, _) = flick_hist[2];
+                        if (b - a).abs() > 12.0 && (b - c).abs() > 12.0 && (a - c).abs() < 6.0 {
+                            println!(
+                                "[flicker] vsync={} (ant={}) estado={} brilho {:.1} -> {:.1} -> {:.1} disp={:?}",
+                                vb, va, mem.read_u32(0x8006_D760), a, b, c, db
+                            );
+                            if flick_saved < 8 {
+                                flick_saved += 1;
+                                for (k, f) in flick_fbs.iter().enumerate() {
+                                    let path = format!("analysis/runtime_dumps/flicker_{}_{}.ppm", vb, k);
+                                    if let Ok(mut file) = std::fs::File::create(&path) {
+                                        let _ = file.write_all(b"P6 640 480 255\n");
+                                        let rgb: Vec<u8> = f.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+                                        let _ = file.write_all(&rgb);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if let Ok(mut g) = sh.fb.lock() {
@@ -1844,6 +1905,32 @@ fn run_game(max_steps: u64, shared: Option<Arc<Shared>>) {
                         fps_t = std::time::Instant::now();
                     }
                 }
+            }
+                if vb_steps_left > 1 && hle.vblank_debt > 0 {
+                    // Vblank intermediario do VSync(n): dispara e executa os
+                    // callbacks agora (os registradores do jogo sao salvos).
+                    hle.vblank_debt -= 1;
+                    vb_steps_left -= 1;
+                    let st = mem.read_u32(0x8006_D760);
+                    let queued = hle.vblank_queue.len();
+                    // O ultimo vblank (ja' na fila) roda depois: insere este antes.
+                    let last: Vec<(u32, u32)> = hle.vblank_queue.drain(..).collect();
+                    hle.queue_vblank(st);
+                    let mid = hle.vblank_queue.len();
+                    let mut guard: u64 = 0;
+                    while (hle.vblank_queue.len() > 0 || hle.cb_depth > 0) && guard < 2_000_000 {
+                        if cpu.step(&mut mem, &mut hle).is_err() {
+                            break;
+                        }
+                        guard += 1;
+                    }
+                    let _ = (queued, mid);
+                    hle.vblank_queue.extend(last);
+                    continue;
+                }
+                vb_steps_left = 0;
+                hle.vblank_debt = 0;
+                break;
             }
         }
     }
@@ -2029,6 +2116,69 @@ fn window_conf() -> macroquad::prelude::Conf {
     }
 }
 
+/// Reamostrador linear 44100 -> taxa do dispositivo para a fila de audio.
+/// - `pos`/amostras anteriores persistem entre callbacks do cpal.
+/// - Pre-buffer de `TARGET` quadros antes de tocar (e de novo apos esvaziar).
+/// - No esvaziamento mantem a ultima amostra (sem degrau ate' zero = sem estalo).
+/// - Controle de taxa de +-0,5% puxa a fila para o alvo (sem descartar amostras).
+struct Resampler {
+    ratio: f64,
+    pos: f64,
+    prev: (f32, f32),
+    cur: (f32, f32),
+    primed: bool,
+    calls: u64,
+    underruns: u64,
+}
+
+impl Resampler {
+    /// Alvo da fila em quadros estereo (~46 ms a 44,1 kHz).
+    const TARGET: usize = 2048;
+
+    fn new(ratio: f64) -> Self {
+        Self { ratio, pos: 0.0, prev: (0.0, 0.0), cur: (0.0, 0.0), primed: false, calls: 0, underruns: 0 }
+    }
+
+    fn next(&mut self, q: &mut std::collections::VecDeque<i16>) -> (f32, f32) {
+        let frames = q.len() / 2;
+        if !self.primed {
+            if frames >= Self::TARGET {
+                self.primed = true;
+            } else {
+                // Enquanto enche o buffer, segura o ultimo valor (sem estalo).
+                return self.cur;
+            }
+        }
+        // Fila acima do alvo -> consome um pouco mais rapido; abaixo -> mais devagar.
+        let err = (frames as f64 - Self::TARGET as f64) / Self::TARGET as f64;
+        let step = self.ratio * (1.0 + (err * 0.005).clamp(-0.005, 0.005));
+        self.pos += step;
+        while self.pos >= 1.0 {
+            if q.len() < 2 {
+                // Esvaziou: segura a amostra e volta a pre-encher.
+                self.primed = false;
+                self.underruns += 1;
+                self.pos = 0.0;
+                return self.cur;
+            }
+            self.prev = self.cur;
+            let l = q.pop_front().unwrap_or(0) as f32 / 32768.0;
+            let r = q.pop_front().unwrap_or(0) as f32 / 32768.0;
+            self.cur = (l, r);
+            self.pos -= 1.0;
+        }
+        self.calls += 1;
+        if self.calls % 48000 == 0 && std::env::var("LOG_AUDIO_OUT").is_ok() {
+            eprintln!("[out] fila={} quadros esvaziamentos={}", q.len() / 2, self.underruns);
+        }
+        let f = self.pos as f32;
+        (
+            self.prev.0 + (self.cur.0 - self.prev.0) * f,
+            self.prev.1 + (self.cur.1 - self.prev.1) * f,
+        )
+    }
+}
+
 fn setup_audio(shared: Arc<Shared>) -> Option<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     // NO_AUDIO=1: nao abre o dispositivo. Serve so' para os meus runs de
@@ -2052,45 +2202,29 @@ fn setup_audio(shared: Arc<Shared>) -> Option<cpal::Stream> {
         sample_format
     );
     let err_fn = |e| eprintln!("[audio] erro: {}", e);
+    // Reamostra 44100 (nosso mixer) -> taxa do dispositivo, com estado que
+    // PERSISTE entre callbacks (antes zerava a cada bloco: estalo a cada ~10 ms e
+    // fase perdida), pre-buffer, "hold" no esvaziamento e controle de taxa.
+    let ratio = 44100.0f64 / config.sample_rate.0 as f64;
+    let mut rs = Resampler::new(ratio);
     let stream = match sample_format {
         cpal::SampleFormat::F32 => {
             let sh = shared.clone();
             device
                 .build_output_stream(
                     &config,
-                    {
-                        // Reamostra 44100 (nosso mixer) -> taxa do dispositivo.
-                        let ratio = 44100.0f64 / config.sample_rate.0 as f64;
-                        let dbg = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
-                        move |data: &mut [f32], _| {
-                            let mut q = sh.audio.lock().unwrap();
-                            let mut pos = 1.0f64;
-                            let (mut pl, mut pr, mut cl, mut cr) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
-                            for frame in data.chunks_mut(channels) {
-                                pos += ratio;
-                                while pos >= 1.0 {
-                                    pl = cl;
-                                    pr = cr;
-                                    cl = q.pop_front().unwrap_or(0) as f32 / 32768.0;
-                                    cr = q.pop_front().unwrap_or(0) as f32 / 32768.0;
-                                    pos -= 1.0;
+                    move |data: &mut [f32], _| {
+                        let mut q = sh.audio.lock().unwrap();
+                        for frame in data.chunks_mut(channels) {
+                            let (l, r) = rs.next(&mut q);
+                            if channels >= 2 {
+                                frame[0] = l;
+                                frame[1] = r;
+                                for x in &mut frame[2..] {
+                                    *x = 0.0;
                                 }
-                                let f = pos as f32;
-                                let l = pl + (cl - pl) * f;
-                                let r = pr + (cr - pr) * f;
-                                let n = dbg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if n % 48000 == 0 {
-                                    eprintln!("[out] n={} qlen={} l={:.4} r={:.4}", n, q.len(), l, r);
-                                }
-                                if channels >= 2 {
-                                    frame[0] = l;
-                                    frame[1] = r;
-                                    for x in &mut frame[2..] {
-                                        *x = 0.0;
-                                    }
-                                } else {
-                                    frame[0] = (l + r) * 0.5;
-                                }
+                            } else {
+                                frame[0] = (l + r) * 0.5;
                             }
                         }
                     },
@@ -2104,33 +2238,19 @@ fn setup_audio(shared: Arc<Shared>) -> Option<cpal::Stream> {
             device
                 .build_output_stream(
                     &config,
-                    {
-                        let ratio = 44100.0f64 / config.sample_rate.0 as f64;
-                        move |data: &mut [i16], _| {
-                            let mut q = sh.audio.lock().unwrap();
-                            let mut pos = 1.0f64;
-                            let (mut pl, mut pr, mut cl, mut cr) = (0i32, 0i32, 0i32, 0i32);
-                            for frame in data.chunks_mut(channels) {
-                                pos += ratio;
-                                while pos >= 1.0 {
-                                    pl = cl;
-                                    pr = cr;
-                                    cl = q.pop_front().unwrap_or(0) as i32;
-                                    cr = q.pop_front().unwrap_or(0) as i32;
-                                    pos -= 1.0;
+                    move |data: &mut [i16], _| {
+                        let mut q = sh.audio.lock().unwrap();
+                        for frame in data.chunks_mut(channels) {
+                            let (l, r) = rs.next(&mut q);
+                            let (l, r) = ((l * 32767.0) as i16, (r * 32767.0) as i16);
+                            if channels >= 2 {
+                                frame[0] = l;
+                                frame[1] = r;
+                                for x in &mut frame[2..] {
+                                    *x = 0;
                                 }
-                                let f = pos as f32;
-                                let l = (pl as f32 + (cl - pl) as f32 * f) as i16;
-                                let r = (pr as f32 + (cr - pr) as f32 * f) as i16;
-                                if channels >= 2 {
-                                    frame[0] = l;
-                                    frame[1] = r;
-                                    for x in &mut frame[2..] {
-                                        *x = 0;
-                                    }
-                                } else {
-                                    frame[0] = ((l as i32 + r as i32) / 2) as i16;
-                                }
+                            } else {
+                                frame[0] = ((l as i32 + r as i32) / 2) as i16;
                             }
                         }
                     },
@@ -2268,8 +2388,18 @@ async fn window_loop() {
             if st == 7 && vs > 3000 && (vs % adv_rate) < 3 {
                 pad |= adv_key; // ○: avanca o dialogo automaticamente
             }
-            if st == 3 && vs > 3000 && (vs % 300) < 3 {
-                pad |= 0x0800; // START no board
+            // AUTO_BOARD_KEY=20: no board aperta ○ (confirma o dialogo de missao
+            // e as escolhas) em vez de START. AUTO_BOARD_RATE = intervalo.
+            let board_key: u32 = std::env::var("AUTO_BOARD_KEY")
+                .ok()
+                .and_then(|s| u32::from_str_radix(s.trim_start_matches("0x"), 16).ok())
+                .unwrap_or(0x0800);
+            let board_rate: u32 = std::env::var("AUTO_BOARD_RATE")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(300);
+            if st == 3 && vs > 3000 && (vs % board_rate) < 3 {
+                pad |= board_key; // START (padrao) ou AUTO_BOARD_KEY no board
             }
         }
         // AUTO_NAV=right|left|up|down: apos entrar no MENU, pulsa uma direcao
@@ -2285,7 +2415,13 @@ async fn window_loop() {
                     auto_nav_at = Some(vs);
                 }
                 if let Some(p) = auto_nav_at {
-                    if vs < p.saturating_add(20) {
+                    // AUTO_NAV_LEN=N: segura a direcao por N vsyncs (padrao 20).
+                    // Com N grande testa a repeticao do carrossel (som da catraca).
+                    let nav_len: u32 = std::env::var("AUTO_NAV_LEN")
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(20);
+                    if vs < p.saturating_add(nav_len) {
                         pad |= match dir.as_str() {
                             "right" => 0x2000,
                             "left" => 0x8000,
@@ -2416,4 +2552,55 @@ fn main() {
         return;
     }
     macroquad::Window::from_config(window_conf(), window_loop());
+}
+
+#[cfg(test)]
+mod audio_out_tests {
+    use super::Resampler;
+    use std::collections::VecDeque;
+
+    /// Produtor irregular (blocos de 16,7 ms e 33,3 ms com jitter) e consumidor
+    /// cpal a 48 kHz em blocos de 10 ms: depois do pre-buffer nao pode haver
+    /// esvaziamento nem degrau (estalo) numa senoide de 440 Hz.
+    #[test]
+    fn audio_out_sem_estalo_com_jitter() {
+        let mut q: VecDeque<i16> = VecDeque::new();
+        let mut rs = Resampler::new(44100.0 / 48000.0);
+        let mut phase = 0.0f64;
+        let mut produced = 0.0f64; // amostras devidas a 44,1 kHz
+        let mut out: Vec<f32> = Vec::new();
+        let mut t = 0.0f64;
+        let mut next_prod = 0.0f64;
+        let mut k = 0u32;
+        while t < 10.0 {
+            // produtor: acorda em 16,7 ms ou 33,3 ms (+-3 ms de jitter)
+            if t >= next_prod {
+                let target = t * 44100.0;
+                while produced < target {
+                    let v = (phase.sin() * 12000.0) as i16;
+                    q.push_back(v);
+                    q.push_back(v);
+                    phase += 2.0 * std::f64::consts::PI * 440.0 / 44100.0;
+                    produced += 1.0;
+                }
+                k += 1;
+                let base = if k % 3 == 0 { 0.0333 } else { 0.0167 };
+                next_prod = t + base + ((k * 7919) % 7) as f64 * 0.001 - 0.003;
+            }
+            // consumidor: bloco de 480 quadros a cada 10 ms
+            for _ in 0..480 {
+                let (l, _) = rs.next(&mut q);
+                out.push(l);
+            }
+            t += 0.010;
+        }
+        let start = 48000; // ignora o primeiro segundo (pre-buffer)
+        let max_jump = out[start..]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        // senoide 440 Hz amp 12000/32768 a 48 kHz: passo maximo ~0,021
+        assert!(max_jump < 0.03, "degrau {} (estalo)", max_jump);
+        assert_eq!(rs.underruns, 0, "fila esvaziou depois do pre-buffer");
+    }
 }

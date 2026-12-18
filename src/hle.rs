@@ -123,15 +123,42 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
             // Antes o contador subia a cada chamada, entao um poll de VSync(-1)
             // "passava" um frame por leitura e timers ficavam errados.
             let mode = a0 as i32;
+            crate::gpu::FRAME_VS.store(hle.vsync, std::sync::atomic::Ordering::Relaxed);
+            if crate::gpu::frame_order_on() {
+                if mode >= 0 {
+                    println!("[fo] vs={} VSync({}) ra=0x{:08X} estado={} gpu_cmds={} rect={} poly={} area={:?}", hle.vsync, mode, cpu.read_reg(31), mem.read_u32(0x8006_D760), mem.gpu.commands, mem.gpu.rect_count, mem.gpu.poly_count, mem.gpu.draw_area);
+                }
+            }
+            if std::env::var("LOG_VSYNC_MODE").is_ok() {
+                let st = mem.read_u32(0x8006_D760);
+                static SEEN: std::sync::Mutex<Vec<(u32, i32)>> = std::sync::Mutex::new(Vec::new());
+                let mut g = SEEN.lock().unwrap();
+                if !g.contains(&(st, mode)) {
+                    g.push((st, mode));
+                    eprintln!("[vsync-mode] estado={} VSync({}) ra=0x{:08X} vsync={}", st, mode, cpu.read_reg(31), hle.vsync);
+                }
+            }
             match mode {
-                -1 => cpu.write_reg(2, hle.vsync),
+                m if m < 0 => cpu.write_reg(2, hle.vsync),
                 1 => cpu.write_reg(2, hle.vsync.saturating_mul(2)),
                 _ => {
-                    hle.vsync = hle.vsync.wrapping_add(1);
+                    // VSync(n>=2) espera n vblanks desde a ultima chamada: e' assim
+                    // que o jogo roda a 30 fps no Story Mode (estado 7 chama
+                    // VSync(2) de 0x80011DB0). Antes todo modo >=0 avancava so' 1
+                    // vblank, entao o jogo rodava a 200%. Nossa CPU e' "instantanea"
+                    // em relacao ao vblank, entao esperar n = avancar n vblanks.
+                    // VSYNC_LEGACY=1: comportamento antigo (1 vblank por chamada), so' p/ comparar.
+                    let n_vb: u32 = if mode >= 2 && std::env::var("VSYNC_LEGACY").is_err() {
+                        (mode as u32).min(8)
+                    } else {
+                        1
+                    };
+                    hle.vsync = hle.vsync.wrapping_add(n_vb);
                     // GP1(05)/GP1(08) passam a valer na borda do VSync: o frame
                     // apresentado usa o display start latcheado, nao o "ao vivo"
                     // (o jogo troca o buffer logo apos desenhar o proximo frame).
                     mem.gpu.display_latched = mem.gpu.display;
+                    mem.gpu.snapshot_display();
                     // O update de pad do jogo (0x8002E458) so' processa quando
                     // este flag e' setado. Ele era setado pelo handler de
                     // VBlank do pad (0x80047920), que trava no JOY_STAT. Setar
@@ -145,21 +172,14 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                     // do CD (gp+0xF4 = 0x80026E24). Era isso que faltava para o
                     // pre-estagio avancar sem nenhum atalho.
                     let cur_state = mem.read_u32(0x8006_D760);
-                    if hle.cb_depth == 0 {
-                        // IRQ 0 = VBlank: tick do sequenciador (libss). Precisa
-                        // rodar tambem no titulo (estado 0), onde a BGM comeca.
-                        // Fica fora do boot (39) e do logo (1), onde o motor
-                        // ainda nao terminou de inicializar.
-                        if hle.intr_cbs[0] != 0 && !matches!(cur_state, 1 | 39) {
-                            hle.vblank_queue.push_back((hle.intr_cbs[0], 0));
-                        }
-                        // Callback principal do jogo (VSyncCallback 0x8001205C).
-                        // Continua restrito aos estados de jogo: no titulo ele
-                        // altera o fluxo title->menu no nosso runtime.
-                        if hle.vblank_cb != 0 && matches!(cur_state, 2 | 3 | 4 | 7 | 8 | 9) {
-                            hle.vblank_queue.push_back((hle.vblank_cb, 0));
-                        }
-                    }
+                    // Callbacks do ULTIMO vblank desta espera. Os n-1 anteriores
+                    // (VSync(2)) sao disparados pelo laco principal, espacados de
+                    // 16,67 ms com o audio misturado entre eles (Hle::queue_vblank).
+                    // Antes os dois ticks rodavam colados e as notas da musica
+                    // saiam agrupadas a 30 Hz (ritmo "manco").
+                    hle.vblank_debt = n_vb - 1;
+                    let cur_state = mem.read_u32(0x8006_D760);
+                    hle.queue_vblank(cur_state);
                     if hle.vsync == 1900 || hle.vsync == 2300 {
                         mem.gpu.order_dump = true;
                         mem.gpu.order_count = 0;
@@ -298,16 +318,16 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
             let fsize = mem.read_u32(table.wrapping_add(id.wrapping_mul(8)).wrapping_add(4));
             if lba > 0 && lba < 0x10000 && fsize > 0 && fsize < 0x20_0000 {
                 let sp = cpu.read_reg(29);
-                // O callback do overlay loader (0x8002DD80) usa a0 = ID do
-                // modulo para calcular o tamanho e mover o heap (gp+0x168).
-                // O loader passa o ID no 5o argumento (pilha). Sem isso, o
-                // callback usa ID 0, o heap para em 0x800C8450 e os packs do
-                // board (id 1447) sobrescrevem o overlay 1.
-                let cb_arg = if a3 >= 0x800B_0000 || a3 == 0x8002_DD80 {
-                    mem.read_u32(sp.wrapping_add(0x10))
-                } else {
-                    0
-                };
+                // O ReadById original (0x8002D160) SEMPRE repassa o 5o argumento
+                // (pilha, sp+0x10) para o callback como a0 -- para qualquer
+                // callback, nao so' os de overlay. Exemplos:
+                //  - overlay loader (0x8002DD80): a0 = ID do modulo (fim do heap).
+                //  - pecas do board (0x8001A770, via 0x8002D838): a0 = slot do
+                //    jogador -> imagem em x=320+slot*128 e CLUT na linha 245+slot.
+                //    Com a0=0 fixo, a peca do 2o jogador sobrescrevia a do 1o
+                //    (Naruto com a paleta/sprite do Mizuki, "cores invertidas") e a
+                //    do 2o jogador era desenhada de VRAM vazia (quadrado escuro).
+                let cb_arg = mem.read_u32(sp.wrapping_add(0x10));
                 let is_overlay = a1 == 0x800A_D450;
                 let has_cb = hle.call_read_cb && (0x8000_0000..0x8020_0000).contains(&a3);
                 if is_overlay || !has_cb {
@@ -538,6 +558,40 @@ pub fn handle_psyq(name: &str, cpu: &mut CpuContext, mem: &mut Memory, hle: &mut
                 );
                 cpu.write_reg(2, 0);
                 return;
+            }
+            // LOG_LOADIMAGE=y0,y1: loga LoadImage que toca as linhas [y0,y1].
+            if let Ok(r) = std::env::var("LOG_LOADIMAGE") {
+                let v: Vec<u32> = r.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+                if v.len() == 2 && y <= v[1] && y + h > v[0] {
+                    let words: Vec<String> = (0..8)
+                        .map(|k| format!("{:08X}", mem.read_u32(a1.wrapping_add(4 * k))))
+                        .collect();
+                    eprintln!(
+                        "[loadimage] ({},{}) {}x{} ra=0x{:08X} rect@0x{:08X} src=0x{:08X} vsync={} [{}]",
+                        x, y, w, h, cpu.read_reg(31), a0, a1, hle.vsync, words.join(" ")
+                    );
+                    // Dentro de 0x8001ECA4 (LoadTim com override): s0/s1 = RECTs
+                    // de override da imagem/CLUT; o chamador fica em sp+0x38.
+                    let ra = cpu.read_reg(31);
+                    if ra == 0x8001_EDFC || ra == 0x8001_EF20 {
+                        let rd = |m: &mut Memory, p: u32| -> String {
+                            if p == 0 { return "nulo".into(); }
+                            format!("({},{},{},{})", m.read_u16(p) as i16, m.read_u16(p + 2) as i16,
+                                    m.read_u16(p + 4) as i16, m.read_u16(p + 6) as i16)
+                        };
+                        let s0 = cpu.read_reg(16);
+                        let s1 = cpu.read_reg(17);
+                        let caller = mem.read_u32(sp.wrapping_add(0x38));
+                        let (r0, r1) = (rd(mem, s0), rd(mem, s1));
+                        eprintln!(
+                            "[loadimage]   caller=0x{:08X} override_img@0x{:08X}={} override_clut@0x{:08X}={}",
+                            caller, s0, r0, s1, r1
+                        );
+                    }
+                }
+            }
+            if crate::gpu::frame_order_on() {
+                println!("[fo] vs={} LoadImage ({},{}) {}x{} ra=0x{:08X}", hle.vsync, x, y, w, h, cpu.read_reg(31));
             }
             let total = w.saturating_mul(h);
             let mut pixels = Vec::with_capacity(total as usize);
@@ -782,6 +836,8 @@ pub struct Hle {
     /// Callbacks de VBlank a executar no proximo passo da CPU, com contexto
     /// salvo (nao usam o atraso de 5000 instrucoes da fila de CD).
     pub vblank_queue: VecDeque<(u32, u32)>,
+    /// Vblanks ainda devidos pelo VSync(n) atual (disparados pelo laco principal).
+    pub vblank_debt: u32,
     pub calls: Vec<String>,
     pub verbose: bool,
     pub call_read_cb: bool,
@@ -862,6 +918,7 @@ impl Hle {
             cb_hits: std::collections::HashMap::new(),
             intr_cbs: [0; 16],
             vblank_queue: VecDeque::new(),
+            vblank_debt: 0,
             calls: Vec::new(),
             verbose: true,
             call_read_cb: std::env::var("NO_READ_CB").is_err(),
@@ -990,6 +1047,24 @@ impl Hle {
 
     /// Proximo callback pendente: primeiro os callbacks ja prontos, depois
     /// completa uma leitura FIFO (copiando na hora) e devolve o callback dela.
+    /// Enfileira os callbacks de UM vblank (IRQ 0 do libss + VSyncCallback do
+    /// jogo), com as mesmas restricoes de estado de antes.
+    pub fn queue_vblank(&mut self, cur_state: u32) {
+        if self.cb_depth != 0 {
+            return;
+        }
+        // IRQ 0 = VBlank: tick do sequenciador (libss). Fora do boot (39) e do
+        // logo (1), onde o motor ainda nao terminou de inicializar.
+        if self.intr_cbs[0] != 0 && !matches!(cur_state, 1 | 39) {
+            self.vblank_queue.push_back((self.intr_cbs[0], 0));
+        }
+        // Callback principal do jogo (VSyncCallback 0x8001205C), so' nos
+        // estados de jogo (no titulo altera o fluxo title->menu).
+        if self.vblank_cb != 0 && matches!(cur_state, 2 | 3 | 4 | 7 | 8 | 9) {
+            self.vblank_queue.push_back((self.vblank_cb, 0));
+        }
+    }
+
     pub fn next_pending(&mut self, mem: &mut Memory) -> Option<(u32, u32)> {
         if let Some(x) = self.cb_queue.pop_front() {
             return Some(x);

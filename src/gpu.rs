@@ -15,6 +15,10 @@ pub struct Gpu {
     pub display: (u32, u32, u32, u32),
     /// Display start/modo latcheados na borda do VSync (GP1 05/08).
     pub display_latched: (u32, u32, u32, u32),
+    /// Copia da area exibida tirada no instante do VSync (ver `snapshot_display`).
+    pub present: Vec<u16>,
+    /// (largura, altura) de `present`.
+    pub present_wh: (u32, u32),
     pub gp1_05: (u32, u32),
     pub gp1_08: u32,
     pub last_e3: u32,
@@ -105,6 +109,26 @@ fn parse_watch() -> Vec<(u32, u32, u32, u32)> {
         .collect()
 }
 
+/// LOG_FRAMEORDER=de,ate: ordem dos eventos por quadro (VSync, GP1(05), DMA de
+/// desenho, LoadImage) numa janela de vsyncs. O HLE atualiza FRAME_VS.
+pub static FRAME_VS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+pub fn frame_order_on() -> bool {
+    use std::sync::OnceLock;
+    static R: OnceLock<Option<(u32, u32)>> = OnceLock::new();
+    let r = R.get_or_init(|| {
+        let v = std::env::var("LOG_FRAMEORDER").ok()?;
+        let n: Vec<u32> = v.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+        (n.len() == 2).then(|| (n[0], n[1]))
+    });
+    match r {
+        Some((a, b)) => {
+            let vs = FRAME_VS.load(std::sync::atomic::Ordering::Relaxed);
+            vs >= *a && vs <= *b
+        }
+        None => false,
+    }
+}
+
 impl Gpu {
     /// Loga (limitado) escritas que intersectam uma regiao de VRAM monitorada.
     pub fn watch_hit(&mut self, kind: &str, x: u32, y: u32, w: u32, h: u32) {
@@ -136,6 +160,8 @@ impl Gpu {
             draw_offset: (0, 0),
             display: (0, 0, 640, 480),
             display_latched: (0, 0, 640, 480),
+            present: Vec::new(),
+            present_wh: (0, 0),
             gp1_05: (0, 0),
             gp1_08: 0,
             last_e3: 0,
@@ -229,6 +255,9 @@ impl Gpu {
                 let x = (word & 0x3FF) as u32;
                 let y = ((word >> 10) & 0x1FF) as u32;
                 self.gp1_05 = (x, y);
+                if frame_order_on() {
+                    println!("[fo] vs={} GP1(05) display=({},{}) gpu_cmds={} area={:?}", FRAME_VS.load(std::sync::atomic::Ordering::Relaxed), x, y, self.commands, self.draw_area);
+                }
                 self.display.0 = x;
                 self.display.1 = y;
             }
@@ -291,6 +320,20 @@ impl Gpu {
     }
 
     pub fn process_dma(&mut self, ram: &[u8], start: u32) {
+        let fo = frame_order_on();
+        let (c0, p0) = (self.commands, self.poly_count);
+        if fo {
+            println!("[fo] vs={} DrawOTag inicio=0x{:08X} area={:?} ofs={:?}",
+                FRAME_VS.load(std::sync::atomic::Ordering::Relaxed), start, self.draw_area, self.draw_offset);
+        }
+        self.process_dma_inner(ram, start);
+        if fo {
+            println!("[fo]        -> cmds={} polys={} area_final={:?}",
+                self.commands - c0, self.poly_count - p0, self.draw_area);
+        }
+    }
+
+    fn process_dma_inner(&mut self, ram: &[u8], start: u32) {
         self.cur_src = 1;
         self.dma_calls += 1;
         let verbose = self.dma_calls <= 4 || (self.trace_dma && self.trace_count < 8);
@@ -980,7 +1023,10 @@ impl Gpu {
             self.draw_mode = (self.draw_mode & !0x1FF) | (tp & 0x1FF);
         }
         if let Some((wx, wy)) = self.spr_at {
-            if self.spr_prints < 200 {
+            if self.spr_prints < 200
+                && self.cur_vsync >= self.spr_lo
+                && self.cur_vsync <= self.spr_hi
+            {
                 let x0 = (0..n).map(|k| pos[k].0).min().unwrap_or(0);
                 let x1 = (0..n).map(|k| pos[k].0).max().unwrap_or(0);
                 let y0 = (0..n).map(|k| pos[k].1).min().unwrap_or(0);
@@ -1359,8 +1405,29 @@ impl Gpu {
         }
     }
 
+    /// Tira a "foto" da area exibida no instante do VSync. A janela e os dumps
+    /// usam esta copia: logo depois do VSync o jogo troca o display (GP1(05)) e
+    /// comeca a redesenhar o buffer que estava na tela; copiar a VRAM mais tarde
+    /// pegava esse buffer pela metade (so' o fundo, sem HUD/dialogo = piscada).
+    pub fn snapshot_display(&mut self) {
+        let (dx, dy, dw, dh) = self.display_latched;
+        let (w, h) = (dw.clamp(1, 1024), dh.clamp(1, 512));
+        self.present.resize((w * h) as usize, 0);
+        for y in 0..h {
+            let row = (((dy + y) & 0x1FF) as usize) * VRAM_W;
+            for x in 0..w {
+                self.present[(y * w + x) as usize] = self.vram[row + ((dx + x) & 0x3FF) as usize];
+            }
+        }
+        self.present_wh = (w, h);
+    }
+
     pub fn save_bmp(&self, path: &str) -> io::Result<()> {
         let (dx, dy, dw, dh) = self.display_latched;
+        let (pw, ph) = self.present_wh;
+        if pw > 0 && self.present.len() >= (pw * ph) as usize {
+            return self.write_bmp_from(path, pw, ph, |x, y| self.present[(y * pw + x) as usize]);
+        }
         self.write_bmp(path, dx, dy, dw.clamp(1, 1024), dh.clamp(1, 512))
     }
 
@@ -1369,6 +1436,10 @@ impl Gpu {
     }
 
     fn write_bmp(&self, path: &str, dx: u32, dy: u32, w: u32, h: u32) -> io::Result<()> {
+        self.write_bmp_from(path, w, h, |x, y| self.vram[Self::idx(dx + x, dy + y)])
+    }
+
+    fn write_bmp_from(&self, path: &str, w: u32, h: u32, px: impl Fn(u32, u32) -> u16) -> io::Result<()> {
         let row_bytes = ((w * 3 + 3) / 4) * 4;
         let pixel_bytes = row_bytes * h;
         let file_size = 54 + pixel_bytes;
@@ -1390,7 +1461,7 @@ impl Gpu {
         for y in 0..h {
             row.fill(0);
             for x in 0..w {
-                let c = self.vram[Self::idx(dx + x, dy + (h - 1 - y))];
+                let c = px(x, h - 1 - y);
                 let r = ((c & 0x1F) << 3) as u8;
                 let g = (((c >> 5) & 0x1F) << 3) as u8;
                 let b = (((c >> 10) & 0x1F) << 3) as u8;

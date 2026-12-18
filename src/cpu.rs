@@ -78,6 +78,7 @@ impl CpuContext {
             if let Some((cb, arg)) = hle.vblank_queue.pop_front() {
                 hle.cb_frames.push((self.regs, self.pc));
                 hle.cb_depth += 1;
+                *hle.cb_hits.entry(cb).or_insert(0) += 1;
                 self.regs[4] = arg;
                 self.regs[31] = CB_TRAMPOLINE;
                 self.pc = cb;
